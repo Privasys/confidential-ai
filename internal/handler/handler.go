@@ -368,8 +368,9 @@ func (h *Handler) requireLoadAuth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 // requireRoleAuth is the shared gate behind requireLoadAuth and
-// requireConfigureAuth: a verified platform bearer carrying one of roles().
-// There is no other way in.
+// requireConfigureAuth: the runtime's statement that it verified this app's
+// owner or admin (configuregrant.go), or, where the runtime states nothing, a
+// verified platform bearer carrying one of roles(). There is no other way in.
 //
 // It used to have two more. A non-empty static LoadToken was accepted as a
 // break-glass, and — the part that mattered — when NEITHER a verifier nor a
@@ -384,6 +385,14 @@ func (h *Handler) requireLoadAuth(next http.HandlerFunc) http.HandlerFunc {
 // prove they own the app cannot load a model into it.
 func (h *Handler) requireRoleAuth(next http.HandlerFunc, roles func() []string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if granted, stated := configureGranted(r); stated {
+			if !granted {
+				writeError(w, http.StatusUnauthorized, "malformed "+configureGrantHeader)
+				return
+			}
+			next(w, r)
+			return
+		}
 		if h.oidcVerifier == nil {
 			// Fail closed. Previously this served the request.
 			writeError(w, http.StatusServiceUnavailable,

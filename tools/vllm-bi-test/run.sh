@@ -11,6 +11,9 @@ mkdir -p "$HOME"
 # tests/ imports tests.utils; the source copy of vllm/ was removed in the
 # image, so `import vllm` still resolves to the patched installed wheel.
 export PYTHONPATH=/opt/vllm-src
+# Never import from the working directory: tests/kernels would shadow the
+# `kernels` package transformers imports.
+export PYTHONSAFEPATH=1
 LOGS=/data/logs
 mkdir -p "$LOGS"
 python3 /opt/bi-test/serve.py "$LOGS" "${PORT:-8080}" &

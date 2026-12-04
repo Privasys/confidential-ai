@@ -15,11 +15,12 @@ LOGS=/data/logs
 mkdir -p "$LOGS"
 python3 /opt/bi-test/serve.py "$LOGS" "${PORT:-8080}" &
 
-# This rerun: the rebased branch, the norm test, and the suite with and
-# without FlashInfer kernels. The full list: env sched-unit norm-unit
-# norm-unit-nofix main-0.8b bi-0.8b bi-0.8b-nofi bi-36 bi-38 lm-0 lm-1
-# bench-0 bench-1.
-STEPS=${STEPS:-"env sched-unit norm-unit norm-unit-nofix bi-0.8b bi-0.8b-nofi bi-36"}
+# This rerun: the scheduler and norm tests, the new GDN test with and without
+# the split fix, the suite, and the accuracy and throughput runs the review
+# asks for. The full list: env sched-unit norm-unit norm-unit-nofix main-0.8b
+# gdn-nofix bi-0.8b bi-0.8b-nofi bi-36 bi-38 lm-0 lm-1 bench-0 bench-gdn
+# bench-gdn-align bench-1.
+STEPS=${STEPS:-"env sched-unit norm-unit gdn-nofix bi-0.8b bi-36 bench-0 bench-gdn bench-gdn-align bench-1 lm-0 lm-1"}
 M36=Qwen/Qwen3.6-35B-A3B-FP8
 M38=Qwen/Qwen3.8-27B-FP8
 cd /opt/vllm-src/tests
@@ -59,8 +60,8 @@ lm() { # bi: gsm8k as the chat model is served, thinking off
     --tasks gsm8k --num_fewshot 5 --apply_chat_template --fewshot_as_multiturn --batch_size auto
 }
 
-bench() { # bi
-  VLLM_BATCH_INVARIANT=$1 vllm serve $M36 --max-model-len 8192 --port 8100 > "$LOGS/bench-$1.server.log" 2>&1 &
+bench() { # bi [name of the server log]
+  VLLM_BATCH_INVARIANT=$1 vllm serve $M36 --max-model-len 8192 --port 8100 > "$LOGS/bench-${2:-$1}.server.log" 2>&1 &
   local pid=$!
   for _ in $(seq 1 240); do curl -sf localhost:8100/health >/dev/null && break; sleep 5; done
   vllm bench serve --model $M36 --port 8100 --dataset-name random --random-input-len 1024 \
@@ -107,26 +108,50 @@ nofi() { # model: the suite without FlashInfer kernels (no flashinfer-cubin, no 
   return $code
 }
 
+# The new GDN test without the rule that keeps two tokens for the last chunk:
+# must fail, or the test does not see what it is for.
+gdn_nofix() {
+  local f=$SITE/vllm/v1/core/sched/scheduler.py
+  cp $f /tmp/scheduler.py
+  sed -i 's/if end == request.num_tokens - 1:/if False:/' $f
+  grep -n "if False:" $f || return 9
+  VLLM_TEST_MODEL=Qwen/Qwen3.5-0.8B pytest -v -s v1/determinism/test_batch_invariance.py -k gdn_prefill
+  local code=$?
+  cp /tmp/scheduler.py $f
+  return $code
+}
+
+# What the GDN part of batch invariance costs, on its own: its kernels, then
+# its chunk alignment, with every other layer as in a normal run.
+bench_gdn() { # align|noalign
+  /opt/bi-test/gdn_only.sh "$SITE" on "$1" || return 9
+  bench 0 "gdn-$1"
+  local code=$?
+  /opt/bi-test/gdn_only.sh "$SITE" off
+  return $code
+}
+
 run env bash -c 'nvidia-smi; python3 -c "import vllm, torch; print(vllm.__version__, torch.__version__)"; cat /opt/gdn-bi.commits'
 run sched-unit pytest -v $SCHED_UNIT
 run norm-unit pytest -v $NORM_UNIT
 run norm-unit-nofix norm_nofix
-# The suite's sliding-window test uses gated google/gemma-2-2b-it: wait for
-# the token (POST /hf-token, kept on /data across redeploys).
-hf_token() {
-  local f=/data/secrets/hf-token
-  for _ in $(seq 1 360); do [ -s $f ] && break; sleep 5; done
-  [ -s $f ] && export HF_TOKEN=$(cat $f)
-}
-case " $STEPS " in *" bi-"*) hf_token ;; esac
+# The suite's sliding-window test uses gated google/gemma-2-2b-it: it needs
+# the token (POST /hf-token, kept on /data across redeploys). Without one the
+# suite runs without that test, which this branch does not touch.
+[ -s /data/secrets/hf-token ] && export HF_TOKEN=$(cat /data/secrets/hf-token)
+SUITE="v1/determinism/test_batch_invariance.py"
+[ -z "${HF_TOKEN:-}" ] && SUITE="$SUITE --deselect $SUITE::test_sliding_window_logprobs_bitwise_alone_vs_mixed_batch"
+run gdn-nofix gdn_nofix
 run main-0.8b main_bi Qwen/Qwen3.5-0.8B
-run bi-0.8b env VLLM_TEST_MODEL=Qwen/Qwen3.5-0.8B pytest -v -s v1/determinism/test_batch_invariance.py
+run bi-0.8b env VLLM_TEST_MODEL=Qwen/Qwen3.5-0.8B pytest -v -s $SUITE
 run bi-0.8b-nofi nofi Qwen/Qwen3.5-0.8B
-run bi-36 env VLLM_TEST_MODEL=$M36 VLLM_GPU_MEMORY_UTILIZATION=0.85 pytest -v -s v1/determinism/test_batch_invariance.py
-run bi-38 env VLLM_TEST_MODEL=$M38 VLLM_GPU_MEMORY_UTILIZATION=0.85 pytest -v -s v1/determinism/test_batch_invariance.py
+run bi-36 env VLLM_TEST_MODEL=$M36 VLLM_GPU_MEMORY_UTILIZATION=0.85 pytest -v -s $SUITE
+run bi-38 env VLLM_TEST_MODEL=$M38 VLLM_GPU_MEMORY_UTILIZATION=0.85 pytest -v -s $SUITE
+run bench-0 bench 0
+run bench-gdn bench_gdn noalign
+run bench-gdn-align bench_gdn align
+run bench-1 bench 1
 run lm-0 lm 0
 run lm-1 lm 1
-run bench-0 bench 0
-run bench-1 bench 1
 status all done
 wait

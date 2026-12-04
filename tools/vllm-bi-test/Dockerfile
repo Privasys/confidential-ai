@@ -8,8 +8,8 @@
 # same way the production image patches its release wheel.
 FROM nvidia/cuda:13.0.3-devel-ubuntu24.04
 
-ARG VLLM_BASE=9172ffc42e16e3a276ab8519c6d6a949c0f1d76c
-ARG VLLM_WHEEL=vllm-0.34.1rc1.dev292%2Bg9172ffc42-cp38-abi3-manylinux_2_28_x86_64.whl
+ARG VLLM_BASE=3e9232d4c4178cbc50e8a5b3fca0a09915fb1547
+ARG VLLM_WHEEL=vllm-0.35.0rc1.dev257%2Bg3e9232d4c-cp38-abi3-manylinux_2_28_x86_64.whl
 # The rebased PR branch, pushed under its own name until its tests pass.
 ARG BRANCH=gdn-bi-rerun
 
@@ -27,10 +27,10 @@ RUN pip3 install --no-cache-dir --break-system-packages uv && \
     printf 'torchvision==0.29.1\ntorchaudio==2.11.0\n' > /tmp/overrides.txt && \
     uv pip install --system --torch-backend=cu130 --override /tmp/overrides.txt \
       "https://wheels.vllm.ai/${VLLM_BASE}/${VLLM_WHEEL}" \
-      "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.4/flashinfer_cubin-0.7.4-py3-none-any.whl" && \
+      "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6.post1/flashinfer_cubin-0.7.6.post1-py3-none-any.whl" && \
     uv pip install --system --no-deps \
-      "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.4/flashinfer_jit_cache-0.7.4+cu130-cp39-abi3-manylinux_2_28_x86_64.whl" \
-      "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.4/flashinfer_jit_cache_sm90a-0.7.4+cu130-cp39-abi3-manylinux_2_28_x86_64.whl" && \
+      "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6.post1/flashinfer_jit_cache-0.7.6.post1+cu130-cp39-abi3-manylinux_2_28_x86_64.whl" \
+      "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6.post1/flashinfer_jit_cache_sm90a-0.7.6.post1+cu130-cp39-abi3-manylinux_2_28_x86_64.whl" && \
     uv pip install --system pytest pytest-asyncio pytest-timeout anthropic tblib cloudpickle httpx requests openai "lm-eval==0.4.13"
 
 # The branch's tests/ tree and its diff applied onto the wheel; main's own
@@ -52,8 +52,8 @@ p.write_text(src + "\n\ndef qwen_triton_warmup(runner, model_config):  # noqa: F
 PYEOF
 ENV VLLM_USE_DEEP_GEMM=0 VLLM_MOE_USE_DEEP_GEMM=0
 
-COPY run.sh serve.py rerun /opt/bi-test/
-RUN chmod +x /opt/bi-test/run.sh
+COPY run.sh serve.py rerun gdn_only.sh /opt/bi-test/
+RUN chmod +x /opt/bi-test/run.sh /opt/bi-test/gdn_only.sh
 
 LABEL org.opencontainers.image.source="https://github.com/Privasys/vllm"
 LABEL ai.privasys.devices="/dev/nvidia0,/dev/nvidiactl,/dev/nvidia-uvm,/dev/nvidia-uvm-tools"

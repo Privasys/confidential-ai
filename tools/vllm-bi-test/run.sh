@@ -157,7 +157,12 @@ status prefetch done "$?"
 status go waiting
 while [ ! -e /tmp/go ]; do sleep 3; done
 # Never beside another user of the GPU, whatever /go says.
-while [ "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)" -gt 2000 ]; do sleep 5; done
+gpu_free() {
+  local used
+  used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1)
+  [[ "$used" =~ ^[0-9]+$ ]] && [ "$used" -lt 2000 ]
+}
+until gpu_free; do sleep 5; done
 status go done 0
 
 run env bash -c 'nvidia-smi; python3 -c "import vllm, torch; print(vllm.__version__, torch.__version__)"; cat /opt/gdn-bi.commits'

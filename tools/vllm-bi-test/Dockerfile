@@ -8,8 +8,8 @@
 # same way the production image patches its release wheel.
 FROM nvidia/cuda:13.0.3-devel-ubuntu24.04
 
-ARG VLLM_BASE=3e9232d4c4178cbc50e8a5b3fca0a09915fb1547
-ARG VLLM_WHEEL=vllm-0.35.0rc1.dev257%2Bg3e9232d4c-cp38-abi3-manylinux_2_28_x86_64.whl
+ARG VLLM_BASE=a4355878766db3707ffde3fe45b918ff3950309f
+ARG VLLM_WHEEL=vllm-0.35.0rc1.dev278%2Bga43558787-cp38-abi3-manylinux_2_28_x86_64.whl
 # The rebased PR branch, pushed under its own name until its tests pass.
 ARG BRANCH=gdn-bi-rerun
 

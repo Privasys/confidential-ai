@@ -23,7 +23,7 @@ python3 /opt/bi-test/serve.py "$LOGS" "${PORT:-8080}" &
 # asks for. The full list: env sched-unit norm-unit norm-unit-nofix main-0.8b
 # gdn-nofix gdn-fix bi-0.8b bi-0.8b-nofi bi-36 bi-38 lm-0 lm-1 bench-0 bench-gdn
 # bench-gdn-align bench-1.
-STEPS=${STEPS:-"env sched-unit norm-unit bi-0.8b gdn-nofix gdn-fix bi-36 bench-0 bench-gdn bench-gdn-align bench-1 lm-0 lm-1"}
+STEPS=${STEPS:-"env sched-unit norm-unit gdn-nofix gdn-fix bi-36 bench-0 bench-gdn bench-gdn-align bench-1 lm-0 lm-1 bi-0.8b"}
 M36=Qwen/Qwen3.6-35B-A3B-FP8
 M38=Qwen/Qwen3.8-27B-FP8
 cd /opt/vllm-src/tests
@@ -134,6 +134,32 @@ bench_gdn() { # align|noalign
   return $code
 }
 
+# The weights first, without the GPU, so this can run beside Confidential AI.
+# Then nothing starts until POST /go: Confidential AI must be stopped by then.
+# Downloads resume; the plain transfer and Xet take turns, as either can stall.
+prefetch() {
+  [ -s /data/secrets/hf-token ] && export HF_TOKEN=$(cat /data/secrets/hf-token)
+  local m n kind
+  for m in Qwen/Qwen3.5-0.8B ibm-granite/granite-3.1-1b-a400m-instruct $M36 google/gemma-2-2b-it openai/gsm8k; do
+    kind=model; [ "$m" = openai/gsm8k ] && kind=dataset
+    for n in $(seq 1 200); do
+      echo "$(date -u +%T) $m try $n"
+      HF_HUB_DISABLE_XET=$((n % 2)) timeout 900 hf download "$m" --repo-type $kind --quiet && break
+      [ "$m" = google/gemma-2-2b-it ] && [ -z "${HF_TOKEN:-}" ] && break
+      sleep 10
+    done
+    du -sh "$HF_HOME"
+  done
+}
+status prefetch running
+prefetch > "$LOGS/prefetch.log" 2>&1
+status prefetch done "$?"
+status go waiting
+while [ ! -e /tmp/go ]; do sleep 3; done
+# Never beside another user of the GPU, whatever /go says.
+while [ "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)" -gt 2000 ]; do sleep 5; done
+status go done 0
+
 run env bash -c 'nvidia-smi; python3 -c "import vllm, torch; print(vllm.__version__, torch.__version__)"; cat /opt/gdn-bi.commits'
 run sched-unit pytest -v $SCHED_UNIT
 run norm-unit pytest -v $NORM_UNIT
@@ -147,7 +173,6 @@ SUITE="v1/determinism/test_batch_invariance.py"
 run gdn-nofix gdn_nofix
 run gdn-fix env VLLM_TEST_MODEL=Qwen/Qwen3.5-0.8B pytest -v -s v1/determinism/test_batch_invariance.py -k gdn_prefill
 run main-0.8b main_bi Qwen/Qwen3.5-0.8B
-run bi-0.8b env VLLM_TEST_MODEL=Qwen/Qwen3.5-0.8B pytest -v -s $SUITE
 run bi-0.8b-nofi nofi Qwen/Qwen3.5-0.8B
 run bi-36 env VLLM_TEST_MODEL=$M36 VLLM_GPU_MEMORY_UTILIZATION=0.85 pytest -v -s $SUITE
 run bi-38 env VLLM_TEST_MODEL=$M38 VLLM_GPU_MEMORY_UTILIZATION=0.85 pytest -v -s $SUITE
@@ -157,5 +182,6 @@ run bench-gdn-align bench_gdn align
 run bench-1 bench 1
 run lm-0 lm 0
 run lm-1 lm 1
+run bi-0.8b env VLLM_TEST_MODEL=Qwen/Qwen3.5-0.8B pytest -v -s $SUITE
 status all done
 wait

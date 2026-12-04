@@ -3,14 +3,19 @@
 
 POST /hf-token stores the request body as the Hugging Face token for gated
 test models, in /data/secrets (outside the logs directory, never served).
+
+POST /go starts the GPU steps, once the weights are there (run.sh).
 """
 
+import hashlib
 import http.server
 import os
 import sys
 
 LOGS, PORT = sys.argv[1], int(sys.argv[2])
 HF_TOKEN_FILE = "/data/secrets/hf-token"
+# The operator of this run holds the secret.
+GO_SHA256 = "051ad73d710d45b727eb72120e67f57972fc7f32fc936e7ff1cf624a3851c0b3"
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -55,6 +60,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with os.fdopen(fd, "w") as f:
                 f.write(token)
             self._send(200, b"stored")
+            return
+        if self.path.split("?", 1)[0].strip("/") == "go":
+            secret = body.decode(errors="replace").strip().strip('"')
+            if hashlib.sha256(secret.encode()).hexdigest() != GO_SHA256:
+                self._send(403, b"not the operator")
+                return
+            open("/tmp/go", "w").close()
+            self._send(200, b"going")
             return
         self.do_GET()
 

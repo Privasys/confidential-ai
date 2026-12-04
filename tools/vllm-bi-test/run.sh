@@ -21,9 +21,9 @@ python3 /opt/bi-test/serve.py "$LOGS" "${PORT:-8080}" &
 # This rerun: the scheduler and norm tests, the new GDN test with and without
 # the split fix, the suite, and the accuracy and throughput runs the review
 # asks for. The full list: env sched-unit norm-unit norm-unit-nofix main-0.8b
-# gdn-nofix bi-0.8b bi-0.8b-nofi bi-36 bi-38 lm-0 lm-1 bench-0 bench-gdn
+# gdn-nofix gdn-fix bi-0.8b bi-0.8b-nofi bi-36 bi-38 lm-0 lm-1 bench-0 bench-gdn
 # bench-gdn-align bench-1.
-STEPS=${STEPS:-"env sched-unit norm-unit gdn-nofix bi-0.8b bi-36 bench-0 bench-gdn bench-gdn-align bench-1 lm-0 lm-1"}
+STEPS=${STEPS:-"env sched-unit norm-unit bi-0.8b gdn-nofix gdn-fix bi-36 bench-0 bench-gdn bench-gdn-align bench-1 lm-0 lm-1"}
 M36=Qwen/Qwen3.6-35B-A3B-FP8
 M38=Qwen/Qwen3.8-27B-FP8
 cd /opt/vllm-src/tests
@@ -145,6 +145,7 @@ run norm-unit-nofix norm_nofix
 SUITE="v1/determinism/test_batch_invariance.py"
 [ -z "${HF_TOKEN:-}" ] && SUITE="$SUITE --deselect $SUITE::test_sliding_window_logprobs_bitwise_alone_vs_mixed_batch"
 run gdn-nofix gdn_nofix
+run gdn-fix env VLLM_TEST_MODEL=Qwen/Qwen3.5-0.8B pytest -v -s v1/determinism/test_batch_invariance.py -k gdn_prefill
 run main-0.8b main_bi Qwen/Qwen3.5-0.8B
 run bi-0.8b env VLLM_TEST_MODEL=Qwen/Qwen3.5-0.8B pytest -v -s $SUITE
 run bi-0.8b-nofi nofi Qwen/Qwen3.5-0.8B

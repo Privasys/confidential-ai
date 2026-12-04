@@ -69,6 +69,11 @@ type OIDCClaims struct {
 	// SID is the session id the token is bound to (revocation handle). Empty
 	// for tokens minted without a session.
 	SID string
+	// Audiences is the `aud` claim and Typ the `typ` claim. Approval marks a
+	// token that approves one vault operation (`vault_op`).
+	Audiences []string
+	Typ       string
+	Approval  bool
 }
 
 // callerCtxKey carries the verified inference caller's subject through the
@@ -238,6 +243,11 @@ func (h *Handler) resolveCaller(r *http.Request) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// The person signed in somewhere; the token must be for here.
+	if err := checkInferenceToken(claims, h.cfg.AppID); err != nil {
+		h.refusedAudiences.note(claims)
+		return "", err
+	}
 	// Reject a token whose session (API key) has been revoked. Checked against
 	// the polled revoked-sid set — no per-request callout.
 	if claims.SID != "" && h.revoked.Has(claims.SID) {
@@ -317,7 +327,9 @@ func (h *Handler) noteCredentialDisagreement(r *http.Request, appAuth, client st
 func (h *Handler) authorizeInference(w http.ResponseWriter, r *http.Request) (*http.Request, bool) {
 	sub, err := h.resolveCaller(r)
 	if sub == "" {
-		if err != nil {
+		if errors.Is(err, errTokenNotForInference) {
+			writeError(w, http.StatusUnauthorized, err.Error())
+		} else if err != nil {
 			writeError(w, http.StatusUnauthorized, "invalid credential")
 		} else {
 			writeError(w, http.StatusUnauthorized, "authentication required")
@@ -437,7 +449,10 @@ func (v *OIDCVerifier) Verify(ctx context.Context, token string) (*OIDCClaims, e
 
 	sub, _ := claims["sub"].(string)
 	sid, _ := claims["sid"].(string)
-	return &OIDCClaims{Subject: sub, Roles: oidcRoles(claims), SID: sid}, nil
+	typ, _ := claims["typ"].(string)
+	_, approval := claims["vault_op"]
+	return &OIDCClaims{Subject: sub, Roles: oidcRoles(claims), SID: sid,
+		Audiences: oidcAudiences(claims), Typ: typ, Approval: approval}, nil
 }
 
 // oidcRoles extracts a string list from the `roles` claim (array form) and
@@ -461,6 +476,23 @@ func oidcRoles(claims map[string]any) []string {
 		}
 	}
 	return out
+}
+
+// oidcAudiences returns the `aud` claim, a string or a list.
+func oidcAudiences(claims map[string]any) []string {
+	switch aud := claims["aud"].(type) {
+	case string:
+		return []string{aud}
+	case []any:
+		var out []string
+		for _, a := range aud {
+			if s, ok := a.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
 }
 
 func oidcCheckAudience(claims map[string]any, expected string) bool {

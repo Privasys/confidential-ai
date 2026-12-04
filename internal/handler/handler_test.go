@@ -23,6 +23,7 @@ func authInference(t *testing.T, h *Handler) string {
 	t.Helper()
 	issuer, mint := jwksTestIDP(t)
 	h.oidcVerifier = NewOIDCVerifier(issuer, "")
+	h.cfg.AppID = testAppID
 	return mint(map[string]any{"iss": issuer, "sub": "test-user", "exp": float64(time.Now().Add(time.Hour).Unix())})
 }
 

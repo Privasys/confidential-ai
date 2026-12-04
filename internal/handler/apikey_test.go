@@ -95,6 +95,7 @@ func TestConflictingCredentialsAreRefused(t *testing.T) {
 	mux, h, _ := messagesHandler(t, messagesReply)
 	issuer, mint := jwksTestIDP(t)
 	h.oidcVerifier = NewOIDCVerifier(issuer, "")
+	h.cfg.AppID = testAppID
 	mintFor := func(sub string) string {
 		return mint(map[string]any{"iss": issuer, "sub": sub, "exp": float64(time.Now().Add(time.Hour).Unix())})
 	}
@@ -145,6 +146,7 @@ func TestAppAuthWinsOverAClientHeader(t *testing.T) {
 	mux, h, _ := messagesHandler(t, messagesReply)
 	issuer, mint := jwksTestIDP(t)
 	h.oidcVerifier = NewOIDCVerifier(issuer, "")
+	h.cfg.AppID = testAppID
 	good := mint(map[string]any{"iss": issuer, "sub": "resolved-user", "exp": float64(time.Now().Add(time.Hour).Unix())})
 	req := messagesRequest()
 	req.Header.Set("X-App-Auth", good)
@@ -162,6 +164,7 @@ func TestApiKeyGoesThroughRevocation(t *testing.T) {
 	mux, h, _ := messagesHandler(t, messagesReply)
 	issuer, mint := jwksTestIDP(t)
 	h.oidcVerifier = NewOIDCVerifier(issuer, "")
+	h.cfg.AppID = testAppID
 	tok := mint(map[string]any{
 		"iss": issuer, "sub": "test-user", "sid": "revoked-session",
 		"exp": float64(time.Now().Add(time.Hour).Unix()),
@@ -188,6 +191,7 @@ func TestAppAuthDisagreementIsLoggedNotRefused(t *testing.T) {
 	mux, h, _ := messagesHandler(t, messagesReply)
 	issuer, mint := jwksTestIDP(t)
 	h.oidcVerifier = NewOIDCVerifier(issuer, "")
+	h.cfg.AppID = testAppID
 	mintFor := func(sub string) string {
 		return mint(map[string]any{"iss": issuer, "sub": sub, "exp": float64(time.Now().Add(time.Hour).Unix())})
 	}
@@ -235,6 +239,7 @@ func TestSameSubjectAcrossAppAuthAndClientIsQuiet(t *testing.T) {
 	mux, h, _ := messagesHandler(t, messagesReply)
 	issuer, mint := jwksTestIDP(t)
 	h.oidcVerifier = NewOIDCVerifier(issuer, "")
+	h.cfg.AppID = testAppID
 	claims := map[string]any{"iss": issuer, "sub": "one-user", "exp": float64(time.Now().Add(time.Hour).Unix())}
 	var logs strings.Builder
 	log.SetOutput(&logs)

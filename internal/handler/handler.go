@@ -67,6 +67,9 @@ type Handler struct {
 		seen map[string]struct{}
 	}
 
+	// refusedAudiences logs the audiences of tokens refused for inference.
+	refusedAudiences refusedAudiences
+
 	// billing meters completed inference and gates requests at zero
 	// balance (the pricing model). Held behind an atomic pointer
 	// because POST /configure can swap the live Reporter at runtime

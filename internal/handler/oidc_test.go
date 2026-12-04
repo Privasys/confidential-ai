@@ -51,6 +51,15 @@ func jwksTestIDP(t *testing.T) (issuer string, mint func(claims map[string]any) 
 	})
 
 	mint = func(claims map[string]any) string {
+		// An API key as the issuer makes them, unless the test says otherwise
+		// (a nil value leaves the claim out).
+		full := map[string]any{"typ": accessTokenTyp, "aud": inferenceKeyAudience}
+		for k, v := range claims {
+			if full[k] = v; v == nil {
+				delete(full, k)
+			}
+		}
+		claims = full
 		hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"ES256","kid":"k1","typ":"at+jwt"}`))
 		pj, _ := json.Marshal(claims)
 		pl := base64.RawURLEncoding.EncodeToString(pj)
@@ -67,6 +76,9 @@ func jwksTestIDP(t *testing.T) (issuer string, mint func(claims map[string]any) 
 	}
 	return srv.URL, mint
 }
+
+// testAppID is the app the handlers under test run as.
+const testAppID = "3a545cb7-740e-4d31-839b-7341359631a2"
 
 func TestOIDCVerifier_HasRole(t *testing.T) {
 	issuer, mint := jwksTestIDP(t)
@@ -175,7 +187,7 @@ func TestRequireLoadAuth_NoStaticTokenNoDevMode(t *testing.T) {
 
 func TestResolveCaller(t *testing.T) {
 	issuer, mint := jwksTestIDP(t)
-	h := &Handler{cfg: &config.Config{OIDCIssuer: issuer}, oidcVerifier: NewOIDCVerifier(issuer, "")}
+	h := &Handler{cfg: &config.Config{OIDCIssuer: issuer, AppID: testAppID}, oidcVerifier: NewOIDCVerifier(issuer, "")}
 	tok := mint(map[string]any{"iss": issuer, "sub": "user-1", "exp": float64(time.Now().Add(time.Hour).Unix())})
 
 	// X-App-Auth (proxied path).
@@ -213,7 +225,7 @@ func TestResolveCaller(t *testing.T) {
 // header without the manager's own "true" marker must grant nothing.
 func TestResolveCaller_AttestedPeer(t *testing.T) {
 	issuer, mint := jwksTestIDP(t)
-	h := &Handler{cfg: &config.Config{OIDCIssuer: issuer}, oidcVerifier: NewOIDCVerifier(issuer, "")}
+	h := &Handler{cfg: &config.Config{OIDCIssuer: issuer, AppID: testAppID}, oidcVerifier: NewOIDCVerifier(issuer, "")}
 
 	// Verified attested caller, no token: identified as the app.
 	r := httptest.NewRequest("POST", "/v1/embeddings", nil)
@@ -260,7 +272,7 @@ func TestResolveCaller_AttestedPeer(t *testing.T) {
 
 func TestResolveCaller_SealedRelaySub(t *testing.T) {
 	issuer, mint := jwksTestIDP(t)
-	h := &Handler{cfg: &config.Config{OIDCIssuer: issuer}, oidcVerifier: NewOIDCVerifier(issuer, "")}
+	h := &Handler{cfg: &config.Config{OIDCIssuer: issuer, AppID: testAppID}, oidcVerifier: NewOIDCVerifier(issuer, "")}
 
 	// Sealed-transport path: no token, relay-asserted subject → the caller.
 	// Without this, mandatory inference auth 401s every sealed chat turn
@@ -300,7 +312,7 @@ func TestResolveCaller_SealedRelaySub(t *testing.T) {
 func TestResolveCaller_RejectsRevokedSid(t *testing.T) {
 	issuer, mint := jwksTestIDP(t)
 	h := &Handler{
-		cfg:          &config.Config{OIDCIssuer: issuer},
+		cfg:          &config.Config{OIDCIssuer: issuer, AppID: testAppID},
 		oidcVerifier: NewOIDCVerifier(issuer, ""),
 		revoked:      newRevokedSet("", time.Minute),
 	}
@@ -324,7 +336,7 @@ func TestResolveCaller_RejectsRevokedSid(t *testing.T) {
 func TestAuthorizeInference(t *testing.T) {
 	issuer, mint := jwksTestIDP(t)
 	tok := mint(map[string]any{"iss": issuer, "sub": "user-2", "exp": float64(time.Now().Add(time.Hour).Unix())})
-	h := &Handler{cfg: &config.Config{OIDCIssuer: issuer}, oidcVerifier: NewOIDCVerifier(issuer, "")}
+	h := &Handler{cfg: &config.Config{OIDCIssuer: issuer, AppID: testAppID}, oidcVerifier: NewOIDCVerifier(issuer, "")}
 
 	// Authentication is mandatory: anonymous → 401.
 	rec := httptest.NewRecorder()
@@ -434,7 +446,7 @@ func TestAuthorizeInference_RejectsCallerWithoutAccount(t *testing.T) {
 	}))
 	defer mgmt.Close()
 
-	h := &Handler{cfg: &config.Config{OIDCIssuer: issuer}, oidcVerifier: NewOIDCVerifier(issuer, "")}
+	h := &Handler{cfg: &config.Config{OIDCIssuer: issuer, AppID: testAppID}, oidcVerifier: NewOIDCVerifier(issuer, "")}
 	h.billing.Store(billing.New(billing.Config{AccountID: "acc", ReportURL: mgmt.URL + "/api/v1/enclave/ai-usage", ReportToken: "t"}))
 
 	call := func(sub string) (int, bool) {
@@ -467,7 +479,7 @@ func TestAuthorizeInference_RejectsCallerWithoutAccount(t *testing.T) {
 // session into the metering attribution.
 func TestResolveCaller_SpendTokenPayer(t *testing.T) {
 	issuer, _ := jwksTestIDP(t)
-	h := &Handler{cfg: &config.Config{OIDCIssuer: issuer}, oidcVerifier: NewOIDCVerifier(issuer, "")}
+	h := &Handler{cfg: &config.Config{OIDCIssuer: issuer, AppID: testAppID}, oidcVerifier: NewOIDCVerifier(issuer, "")}
 
 	r := httptest.NewRequest("POST", "/v1/chat/completions", nil)
 	r.Header.Set(payerHeader, " user-pairwise-sub ")
@@ -511,7 +523,7 @@ func TestResolveCaller_SpendTokenPayer(t *testing.T) {
 // bearer, or the relay subject name a person.
 func TestResolveCaller_IgnoresAppSuppliedActingUser(t *testing.T) {
 	issuer, _ := jwksTestIDP(t)
-	h := &Handler{cfg: &config.Config{OIDCIssuer: issuer}, oidcVerifier: NewOIDCVerifier(issuer, "")}
+	h := &Handler{cfg: &config.Config{OIDCIssuer: issuer, AppID: testAppID}, oidcVerifier: NewOIDCVerifier(issuer, "")}
 
 	r := httptest.NewRequest("POST", "/v1/chat/completions", nil)
 	r.Header.Set(peerVerifiedHeader, "true")

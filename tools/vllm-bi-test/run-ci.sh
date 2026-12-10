@@ -59,6 +59,11 @@ status go done 0
 
 cd /vllm-workspace
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
+# The image sets VLLM_GPU_SYNC_CHECK=error, a debug check that raises on any
+# copy that may synchronise. In confidential-computing mode (this H100, not
+# CI's B200) vLLM copies host to device from unpinned memory, so "error" kills
+# the engine on the first request. "warn" logs it instead; no numeric effect.
+export VLLM_GPU_SYNC_CHECK=warn
 CI_TEST=tests/v1/determinism/test_batch_invariance.py
 
 # The module the tests import, from the working directory pytest runs in.

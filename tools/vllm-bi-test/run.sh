@@ -18,12 +18,12 @@ LOGS=/data/logs
 mkdir -p "$LOGS"
 python3 /opt/bi-test/serve.py "$LOGS" "${PORT:-8080}" &
 
-# This rerun: the scheduler and norm tests, the new GDN test with and without
-# the split fix, the suite, and the accuracy and throughput runs the review
-# asks for. The full list: env sched-unit norm-unit norm-unit-nofix main-0.8b
-# gdn-nofix gdn-fix bi-0.8b bi-0.8b-nofi bi-36 bi-38 lm-0 lm-1 bench-0 bench-gdn
-# bench-gdn-align bench-1.
-STEPS=${STEPS:-"env sched-unit norm-unit gdn-nofix gdn-fix bi-36 bench-0 bench-gdn bench-gdn-align bench-1 lm-0 lm-1 bi-0.8b"}
+# This rerun: the B200 CI job failed bs1_vs_bsN for Qwen3.5-0.8B on the
+# rebased branch; does the H100 too? The CI command as is, then the suite with
+# and without FlashInfer. The full list: env sched-unit norm-unit
+# norm-unit-nofix main-0.8b gdn-nofix gdn-fix bi-ci bi-0.8b bi-0.8b-nofi bi-36
+# bi-38 lm-0 lm-1 bench-0 bench-gdn bench-gdn-align bench-1.
+STEPS=${STEPS:-"env norm-unit gdn-fix bi-ci bi-0.8b-nofi bi-0.8b"}
 M36=Qwen/Qwen3.6-35B-A3B-FP8
 M38=Qwen/Qwen3.8-27B-FP8
 cd /opt/vllm-src/tests
@@ -139,8 +139,10 @@ bench_gdn() { # align|noalign
 # Downloads resume; the plain transfer and Xet take turns, as either can stall.
 prefetch() {
   [ -s /data/secrets/hf-token ] && export HF_TOKEN=$(cat /data/secrets/hf-token)
-  local m n kind
-  for m in Qwen/Qwen3.5-0.8B ibm-granite/granite-3.1-1b-a400m-instruct $M36 google/gemma-2-2b-it openai/gsm8k; do
+  local m n kind models="Qwen/Qwen3.5-0.8B ibm-granite/granite-3.1-1b-a400m-instruct google/gemma-2-2b-it"
+  # The 35B and gsm8k only when a step uses them.
+  case " $STEPS " in *" bi-36 "*|*" bench-"*|*" lm-"*) models="$models $M36 openai/gsm8k" ;; esac
+  for m in $models; do
     kind=model; [ "$m" = openai/gsm8k ] && kind=dataset
     for n in $(seq 1 200); do
       echo "$(date -u +%T) $m try $n"
@@ -177,6 +179,8 @@ SUITE="v1/determinism/test_batch_invariance.py"
 [ -z "${HF_TOKEN:-}" ] && SUITE="$SUITE --deselect $SUITE::test_sliding_window_logprobs_bitwise_alone_vs_mixed_batch"
 run gdn-nofix gdn_nofix
 run gdn-fix env VLLM_TEST_MODEL=Qwen/Qwen3.5-0.8B pytest -v -s v1/determinism/test_batch_invariance.py -k gdn_prefill
+# The line the PR adds to the B200 Batch Invariance job, as CI runs it.
+run bi-ci env VLLM_TEST_MODEL=Qwen/Qwen3.5-0.8B pytest -v -s v1/determinism/test_batch_invariance.py -k 'bs1_vs_bsN or ragged_chunked_prefill or gdn'
 run main-0.8b main_bi Qwen/Qwen3.5-0.8B
 run bi-0.8b-nofi nofi Qwen/Qwen3.5-0.8B
 run bi-36 env VLLM_TEST_MODEL=$M36 VLLM_GPU_MEMORY_UTILIZATION=0.85 pytest -v -s $SUITE

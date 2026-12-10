@@ -1,0 +1,13 @@
+# Night-test harness, CI variant: vLLM CI's own test image for the PR head
+# (public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:<commit>, the image its B200
+# Batch Invariance job ran), pinned by digest, with only the log server and
+# the run script added. Nothing in the image's vLLM is changed: no RUN step.
+# Run on Imperial's H100 while Confidential AI is stopped. Not a product image.
+ARG CI_IMAGE=public.ecr.aws/q9t5s3a7/vllm-ci-test-repo@sha256:e74667cbf619c9db2159bf424c73e1851c89481a78865dbff055e6ad43215620
+FROM ${CI_IMAGE}
+
+COPY --chmod=755 serve.py run-ci.sh /opt/bi-test/
+
+LABEL org.opencontainers.image.source="https://github.com/Privasys/vllm"
+LABEL ai.privasys.devices="/dev/nvidia0,/dev/nvidiactl,/dev/nvidia-uvm,/dev/nvidia-uvm-tools"
+ENTRYPOINT ["/opt/bi-test/run-ci.sh"]

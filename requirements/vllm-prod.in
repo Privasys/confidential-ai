@@ -1,0 +1,2 @@
+vllm @ https://wheels.vllm.ai/962c5de1081ab97b019db1f07b8ad1a934f559f6/vllm-0.35.0rc1.dev840%2Bg962c5de10-cp38-abi3-manylinux_2_28_x86_64.whl
+flashinfer-cubin @ https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6.post1/flashinfer_cubin-0.7.6.post1-py3-none-any.whl

@@ -138,42 +138,45 @@ ENV UV_BREAK_SYSTEM_PACKAGES=1
 # "flashinfer.jit_cache.providers" entry point, so the wrapper plus the H100
 # provider (sm90a) is complete for this image; both go in with --no-deps in
 # a second step, which keeps the five other generations' kernels out.
-# Supply chain: every artifact fetched here is checked against a SHA-256
-# written in this file before it is installed, and the build fails on any
-# mismatch. vLLM's per-commit wheel is not a release asset (it is what vLLM's
-# CI publishes at wheels.vllm.ai and the index carries no hash), so the pin is
-# the only thing tying it to what was reviewed; the FlashInfer pins equal the
-# digests GitHub reports for the release assets. uv itself is pinned by
-# version and hash through pip --require-hashes. What uv then resolves from
-# PyPI for vLLM's own requirements (torch and the rest) is not hash-pinned.
+# Supply chain: everything installed here is checked against a SHA-256 in
+# this repository before it is installed, and the build fails on any
+# mismatch. vLLM and its whole dependency closure (torch, FlashInfer's Python
+# package and cubins, transformers, ...) come from requirements/vllm-prod.lock,
+# generated with `uv pip compile --generate-hashes` (command in its header)
+# and installed with --require-hashes. vLLM's per-commit wheel is not a
+# release asset (wheels.vllm.ai, whose index carries no hash), so the lock's
+# hash is the only thing tying it to what was reviewed. The two jit-cache
+# wheels go in separately with --no-deps (their wrapper would otherwise pull
+# five GPU generations), each checked with sha256sum, and equal the digests
+# GitHub reports for those release assets. uv itself is pinned by version and
+# hash through pip --require-hashes.
+#
+# Index: torch, torchvision and the CUDA runtime come from the PyTorch cu130
+# index, searched first; what it does not carry (torchaudio 2.11.1, which
+# vLLM pins at this commit, is only on PyPI) comes from PyPI. This is how
+# vLLM's own image installs (docker/Dockerfile, --index-strategy
+# unsafe-first-match); --torch-backend=cu130 alone cannot resolve it.
 ARG UV_VERSION=0.13.14
 ARG UV_SHA256=85c4e2d5f0523ada5960ac12795462083e0b5a28a32498637563704d7bff4632
-ARG VLLM_WHEEL_URL=https://wheels.vllm.ai/962c5de1081ab97b019db1f07b8ad1a934f559f6/vllm-0.35.0rc1.dev840%2Bg962c5de10-cp38-abi3-manylinux_2_28_x86_64.whl
-ARG VLLM_WHEEL=vllm-0.35.0rc1.dev840+g962c5de10-cp38-abi3-manylinux_2_28_x86_64.whl
-ARG VLLM_WHEEL_SHA256=8df5369fc7831b89ce22d74c8aa1364ba4465bd1ec1c7dfb1f8deb9916e23042
 ARG FI=https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6.post1
-ARG FI_CUBIN=flashinfer_cubin-0.7.6.post1-py3-none-any.whl
-ARG FI_CUBIN_SHA256=7ff64fe6c98280d915f84e2b25b5f9320d51e7b1eccb14002bd9a2173413e72d
 ARG FI_JIT=flashinfer_jit_cache-0.7.6.post1+cu130-cp39-abi3-manylinux_2_28_x86_64.whl
 ARG FI_JIT_SHA256=85b8e689e0fb087bd36459b1ed293a7298b584b20620b01dac7b86188f7809fb
 ARG FI_JIT_SM90A=flashinfer_jit_cache_sm90a-0.7.6.post1+cu130-cp39-abi3-manylinux_2_28_x86_64.whl
 ARG FI_JIT_SM90A_SHA256=37e1ab6b0db53e4863c40a8b06f13434aba3bbb645c2b02b93230fc80fe5b4c0
+COPY requirements/vllm-prod.lock /tmp/vllm-prod.lock
 RUN set -eu && \
     echo "uv==${UV_VERSION} --hash=sha256:${UV_SHA256}" > /tmp/uv-requirements.txt && \
     pip3 install --no-cache-dir --break-system-packages --require-hashes -r /tmp/uv-requirements.txt && \
+    uv pip install --system --require-hashes --index-strategy unsafe-first-match -r /tmp/vllm-prod.lock && \
     mkdir -p /tmp/wheels && cd /tmp/wheels && \
-    curl -fsSL -o "${VLLM_WHEEL}" "${VLLM_WHEEL_URL}" && \
-    curl -fsSL -o "${FI_CUBIN}" "${FI}/${FI_CUBIN}" && \
     curl -fsSL -o "${FI_JIT}" "${FI}/${FI_JIT}" && \
     curl -fsSL -o "${FI_JIT_SM90A}" "${FI}/${FI_JIT_SM90A}" && \
     printf '%s  %s\n' \
-      "${VLLM_WHEEL_SHA256}" "${VLLM_WHEEL}" \
-      "${FI_CUBIN_SHA256}" "${FI_CUBIN}" \
       "${FI_JIT_SHA256}" "${FI_JIT}" \
       "${FI_JIT_SM90A_SHA256}" "${FI_JIT_SM90A}" | sha256sum -c - && \
-    uv pip install --system --torch-backend=cu130 "./${VLLM_WHEEL}" "./${FI_CUBIN}" && \
     uv pip install --system --no-deps "./${FI_JIT}" "./${FI_JIT_SM90A}" && \
-    cd / && rm -rf /tmp/wheels /tmp/uv-requirements.txt && \
+    cd / && rm -rf /tmp/wheels /tmp/uv-requirements.txt /tmp/vllm-prod.lock && \
+    python3 -c "from importlib.metadata import version as v; assert v('torch') == '2.14.0+cu130', v('torch'); print('torch', v('torch'), 'vllm', v('vllm'), 'flashinfer', v('flashinfer-python'))" && \
     python3 -c "import flashinfer_jit_cache as j; p=j.get_jit_cache_providers(); assert any('sm90a' in x.cuda_architectures for x in p), p; print('flashinfer jit-cache providers:', [x.provider_id for x in p])"
 
 # Batch invariance for the GDN (Qwen3.5/3.6) path. vLLM's VLLM_BATCH_INVARIANT

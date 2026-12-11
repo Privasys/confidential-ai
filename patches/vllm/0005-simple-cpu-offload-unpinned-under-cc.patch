@@ -2,7 +2,7 @@ Keep SimpleCPUOffload's CPU KV buffers unpinned under NVIDIA Confidential
 Computing.
 
 Upstream PR vllm-project/vllm#69432 (Privasys/vllm cpu-kv-offload-cc,
-62556f767), runtime file only; the diff applies unchanged onto v0.34.0.
+62556f767), runtime file only, taken onto 962c5de108 (the wheel's commit).
 
 The connector pins its CPU KV buffers with cudaHostRegister, which the H100
 refuses for guest memory in CC mode, so `--kv-offloading-size` killed the
@@ -13,7 +13,7 @@ change on main: 6,336 of 6,505 prompt tokens reloaded from the CPU tier,
 TTFT 0.196 s vs 4.47 s cold, output byte-identical to the GPU-cache hit.
 
 diff --git a/vllm/v1/simple_kv_offload/worker.py b/vllm/v1/simple_kv_offload/worker.py
-index cac204c14..7160569e6 100644
+index 3421761e2e..62c03be40a 100644
 --- a/vllm/v1/simple_kv_offload/worker.py
 +++ b/vllm/v1/simple_kv_offload/worker.py
 @@ -9,6 +9,7 @@ import torch
@@ -24,7 +24,7 @@ index cac204c14..7160569e6 100644
  from vllm.utils.host_memory import (
      host_registration_ranges,
      pin_tensor,
-@@ -245,7 +246,15 @@ class SimpleCPUOffloadWorker:
+@@ -248,7 +249,15 @@ class SimpleCPUOffloadWorker:
          )
  
          pin_memory = PIN_MEMORY

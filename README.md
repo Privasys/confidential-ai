@@ -57,7 +57,7 @@ Send `X-Privasys-Reproducibility: 1` (or `strict`, which also gives the request 
     "temperature": 0.7, "top_p": 0.8, "top_k": 20, "max_tokens": 1024,
     "model": "qwen36-35b-a3b-fp8",
     "quantization": "fp8",
-    "vllm_version": "0.34.0",
+    "vllm_version": "0.35.0rc1.dev840+g962c5de10",
     "cuda_version": "13.0.3",
     "gpu": "H100-80GB",
     "tensor_parallel_size": 1,

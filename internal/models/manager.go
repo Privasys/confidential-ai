@@ -227,6 +227,14 @@ type LoadRequest struct {
 	// first observed bringing up cai-next on m4, 2026-08-24. We serve
 	// text-only; a future vision deployment sets this true explicitly.
 	EnableMultimodal bool `json:"enable_multimodal,omitempty"`
+
+	// TrustRemoteCode passes `--trust-remote-code`. Qwen4 needs it: its
+	// chat encoding is the checkpoint's own tokenization_qwen4.py and
+	// encoding_qwen4.py (the Jinja template in tokenizer-compat/ is for
+	// backward compatibility only, and vLLM's qwen4 tokenizer mode refuses
+	// it). That code is part of the snapshot fetchFullSnapshot downloads, so
+	// the model digest this deployment reports covers the exact files run.
+	TrustRemoteCode bool `json:"trust_remote_code,omitempty"`
 }
 
 // Status is the response for GET /v1/models/status.
@@ -518,6 +526,19 @@ func (m *Manager) normalizeRequest(req LoadRequest) LoadRequest {
 		if !req.EnableThinking {
 			req.EnableThinking = true
 		}
+	}
+	if strings.Contains(lname, "qwen4") {
+		if req.ReasoningParser == "" {
+			req.ReasoningParser = "qwen4"
+		}
+		if req.ToolCallParser == "" {
+			req.ToolCallParser = "qwen4"
+			req.EnableAutoToolChoice = true
+		}
+		req.TrustRemoteCode = true
+		// No enable_thinking default: Qwen4 thinks at "high" unless asked
+		// otherwise, and a forced enable_thinking=true conflicts with a
+		// caller's reasoning_effort "off" (the encoder refuses the pair).
 	}
 	if strings.Contains(lname, "qwen3") || strings.Contains(lname, "qwen36") || strings.Contains(lname, "qwen35") {
 		if req.ReasoningParser == "" {
@@ -1246,6 +1267,9 @@ func buildVLLMArgs(req LoadRequest, modelPath string, port int) []string {
 	}
 	if req.EnableAutoToolChoice {
 		args = append(args, "--enable-auto-tool-choice")
+	}
+	if req.TrustRemoteCode {
+		args = append(args, "--trust-remote-code")
 	}
 	if req.ChatTemplate != "" {
 		// Convenience: shorthand like "gemma4" resolves to the official

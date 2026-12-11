@@ -37,6 +37,15 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X github.com/privasys/conf
 # NVIDIA driver (595.91.07 at tdx-gpu-v0.6.68) supports CUDA 13.0.
 FROM nvidia/cuda:13.0.3-devel-ubuntu24.04
 
+# vLLM main at 962c5de108 (2026-12-11, 0.35.0rc1.dev840), the commit our
+# upstream GDN batch-invariance PR (#69488) is based on, from vLLM's
+# per-commit wheel. What we move FOR: Qwen4 (#71659, Qwen4MoeForConditional
+# Generation, merged 2026-12-04, in no release yet) with batch invariance,
+# which needs our three runtime PRs on top (patches 0001, 0005, 0006).
+# Same CUDA 13.0 default wheel and torch 2.14.0 as v0.34.0; FlashInfer moves
+# to 0.7.6.post1 (requirements/cuda.txt at that commit). Python 3.12 is
+# still supported (requires-python >=3.11,<3.15).
+#
 # vLLM v0.34.0 (2026-11-16), five releases past v0.29.0. What we upgrade
 # FOR: the KV-cache offloading connector (CPU tier for agent prefixes) and
 # five releases of GDN and FP8 MoE work. Release audit 2026-11-22: every
@@ -117,9 +126,11 @@ ENV UV_BREAK_SYSTEM_PACKAGES=1
 # build, matching flashinfer-python==0.6.16.post3 from vLLM's
 # requirements) so the kernel set is part of the image digest.
 #
-# v0.34.0: the default wheel is the CUDA 13 build, paired with the cu130
-# PyTorch backend and FlashInfer 0.7.3 (vLLM's requirements/cuda.txt pins
-# flashinfer-python==0.7.3, so the cubin and jit-cache wheels match it).
+# The default wheel is the CUDA 13.0 build, paired with the cu130 PyTorch
+# backend and FlashInfer 0.7.6.post1 (vLLM's requirements/cuda.txt at
+# 962c5de108 pins flashinfer-python==0.7.6.post1, so the cubin and jit-cache
+# wheels match it). The vLLM wheel is the per-commit build vLLM's CI
+# publishes at wheels.vllm.ai/<commit>/.
 #
 # From 0.7.x the jit-cache is a 4 KB wrapper whose requirements pull one
 # provider wheel per GPU generation (sm80, sm89, sm90a, sm100a, sm103a,
@@ -129,11 +140,11 @@ ENV UV_BREAK_SYSTEM_PACKAGES=1
 # a second step, which keeps the five other generations' kernels out.
 RUN pip3 install --no-cache-dir --break-system-packages uv && \
     uv pip install --system --torch-backend=cu130 \
-      "https://github.com/vllm-project/vllm/releases/download/v0.34.0/vllm-0.34.0-cp38-abi3-manylinux_2_28_x86_64.whl" \
-      "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.3/flashinfer_cubin-0.7.3-py3-none-any.whl" && \
+      "https://wheels.vllm.ai/962c5de1081ab97b019db1f07b8ad1a934f559f6/vllm-0.35.0rc1.dev840%2Bg962c5de10-cp38-abi3-manylinux_2_28_x86_64.whl" \
+      "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6.post1/flashinfer_cubin-0.7.6.post1-py3-none-any.whl" && \
     uv pip install --system --no-deps \
-      "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.3/flashinfer_jit_cache-0.7.3+cu130-cp39-abi3-manylinux_2_28_x86_64.whl" \
-      "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.3/flashinfer_jit_cache_sm90a-0.7.3+cu130-cp39-abi3-manylinux_2_28_x86_64.whl" && \
+      "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6.post1/flashinfer_jit_cache-0.7.6.post1+cu130-cp39-abi3-manylinux_2_28_x86_64.whl" \
+      "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6.post1/flashinfer_jit_cache_sm90a-0.7.6.post1+cu130-cp39-abi3-manylinux_2_28_x86_64.whl" && \
     python3 -c "import flashinfer_jit_cache as j; p=j.get_jit_cache_providers(); assert any('sm90a' in x.cuda_architectures for x in p), p; print('flashinfer jit-cache providers:', [x.provider_id for x in p])"
 
 # Batch invariance for the GDN (Qwen3.5/3.6) path. vLLM's VLLM_BATCH_INVARIANT
@@ -170,19 +181,33 @@ RUN pip3 install --no-cache-dir --break-system-packages uv && \
 #   0005: SimpleCPUOffload keeps its CPU KV buffers unpinned under NVIDIA CC
 #         (upstream PR #69432), so the CPU prefix-cache tier
 #         (kv_offloading_size_gb) can start on the H100 in CC mode.
+# Moved to main 962c5de108 on 2026-12-11. The patch set is regenerated as
+# runtime-only diffs against that exact commit (the wheel's), from our
+# upstream branches:
+#   0001: vllm#69488 (gdn-batch-invariance, 11d759c402): the whole GDN
+#         batch-invariance work, replacing the #45819-based 0001 and our
+#         chunk-alignment port 0004; it includes the B200 fix (chunk_delta_h
+#         pinned to num_warps=4 under VLLM_BATCH_INVARIANT).
+#   0003: unchanged in substance (upstream still drops `seed`).
+#   0005: vllm#69432 (cpu-kv-offload-cc) taken onto 962c5de108.
+#   0006: Privasys/vllm ple-batch-invariance: Qwen4's PLE short conv claims
+#         batch invariance (it is per-token as written), without which a
+#         Qwen4 engine refuses to start under VLLM_BATCH_INVARIANT=1.
 COPY patches/vllm/ /opt/vllm-patches/
 RUN cd /usr/local/lib/python3.12/dist-packages && \
-    for p in /opt/vllm-patches/0001-gdn-batch-invariance-pr45819.patch \
+    for p in /opt/vllm-patches/0001-gdn-batch-invariance-pr69488.patch \
              /opt/vllm-patches/0003-anthropic-messages-seed.patch \
-             /opt/vllm-patches/0004-gdn-prefill-chunk-alignment.patch \
-             /opt/vllm-patches/0005-simple-cpu-offload-unpinned-under-cc.patch; do \
+             /opt/vllm-patches/0005-simple-cpu-offload-unpinned-under-cc.patch \
+             /opt/vllm-patches/0006-ple-short-conv-batch-invariance.patch; do \
       patch -p1 --forward --no-backup-if-mismatch < "$p" || exit 1; \
     done && \
-    python3 -c "import ast,pathlib; [ast.parse(pathlib.Path(f).read_text()) for f in ('vllm/entrypoints/anthropic/protocol.py','vllm/entrypoints/anthropic/serving.py','vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py','vllm/model_executor/layers/mamba/gdn/base.py','vllm/v1/attention/backends/gdn_attn.py','vllm/v1/core/sched/scheduler.py','vllm/platforms/interface.py','vllm/v1/simple_kv_offload/worker.py')]; print('vllm patches applied')" && \
+    python3 -c "import ast,pathlib; [ast.parse(pathlib.Path(f).read_text()) for f in ('vllm/entrypoints/anthropic/protocol.py','vllm/entrypoints/anthropic/serving.py','vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py','vllm/model_executor/layers/mamba/abstract.py','vllm/v1/attention/backends/gdn_attn.py','vllm/v1/core/sched/scheduler.py','vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py','vllm/v1/simple_kv_offload/worker.py','vllm/v1/attention/backends/short_conv_attn.py')]; print('vllm patches applied')" && \
     grep -q 'return backend, "triton"' vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py && \
     grep -q "seed=anthropic_request.seed" vllm/entrypoints/anthropic/serving.py && \
-    grep -q "_prefill_chunk_aligned_split" vllm/v1/core/sched/scheduler.py && \
-    grep -q "CPU offload buffers" vllm/v1/simple_kv_offload/worker.py
+    grep -q "_validate_prefill_chunk_alignment" vllm/v1/core/sched/scheduler.py && \
+    grep -q "_prune_configs" vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py && \
+    grep -q "CPU offload buffers" vllm/v1/simple_kv_offload/worker.py && \
+    grep -q "decode path reads from the state exactly" vllm/v1/attention/backends/short_conv_attn.py
 
 # Every engine this image starts runs batch-invariant: a request's tokens no
 # longer depend on what else vLLM batched with it, so the same seed, prompt
@@ -237,7 +262,7 @@ PYEOF
 # reproducibility.
 RUN mkdir -p /opt/vllm-templates && \
     curl -fsSL -o /opt/vllm-templates/tool_chat_template_gemma4.jinja \
-      https://raw.githubusercontent.com/vllm-project/vllm/v0.34.0/examples/tool_chat_template_gemma4.jinja
+      https://raw.githubusercontent.com/vllm-project/vllm/962c5de1081ab97b019db1f07b8ad1a934f559f6/examples/tool_chat_template_gemma4.jinja
 
 COPY --from=builder /confidential-ai /usr/local/bin/confidential-ai
 COPY scripts/entrypoint.sh /opt/confidential-ai/entrypoint.sh
@@ -265,7 +290,7 @@ ENV MODELS_DIR=/models
 # the wheel. (The running server is always correct — vLLM's
 # system_fingerprint comes from the wheel itself — but our attestation
 # metadata must match it.)
-ENV VLLM_VERSION=0.34.0
+ENV VLLM_VERSION=0.35.0rc1.dev840+g962c5de10
 ENV CUDA_VERSION=13.0.3
 
 # Disable DeepGEMM FP8 JIT path. vLLM v0.21.0+ ships bundled DeepGEMM

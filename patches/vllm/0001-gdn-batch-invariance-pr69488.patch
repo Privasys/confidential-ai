@@ -1,0 +1,536 @@
+GDN (Qwen3.5/3.6/4) batch invariance: upstream PR vllm-project/vllm#69488
+(Privasys/vllm gdn-batch-invariance, 11d759c402), runtime files only, as the
+diff from its base 962c5de108 (the commit the wheel is built from).
+
+It supersedes the older #45819-based patch and our chunk-alignment port: the
+GDN layers get the batch-invariant decode and prefill paths, prefill chunks
+end on the FLA chunk size, and chunk_delta_h's autotune is pinned to
+num_warps=4 under VLLM_BATCH_INVARIANT (the B200 fix from review). CI on
+the PR passes the batch-invariance suite, bs1_vs_bsN included, on B200.
+
+diff --git a/vllm/model_executor/layers/mamba/abstract.py b/vllm/model_executor/layers/mamba/abstract.py
+index 98c2dfddbc..dd95d08243 100644
+--- a/vllm/model_executor/layers/mamba/abstract.py
++++ b/vllm/model_executor/layers/mamba/abstract.py
+@@ -80,6 +80,10 @@ class MambaBase(AttentionLayerBase):
+         """
+         return None
+ 
++    def get_prefill_chunk_alignment(self) -> int:
++        """Token alignment every non-final prefill chunk must end on."""
++        return 1
++
+     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
+         """The spec of the layer's page: its states back to back. A layer
+         whose states are sharded across TP returns a spec that names them as
+@@ -109,6 +113,7 @@ class MambaBase(AttentionLayerBase):
+             num_speculative_blocks=get_mamba_num_speculative_blocks(vllm_config),
+             num_prefill_checkpoint_blocks=int(checkpoint_alignment is not None),
+             prefill_checkpoint_alignment=checkpoint_alignment,
++            prefill_chunk_alignment=self.get_prefill_chunk_alignment(),
+         )
+ 
+     def get_attn_backend(self) -> type[AttentionBackend]:
+diff --git a/vllm/model_executor/layers/mamba/gdn/olmo_gdn_linear_attn.py b/vllm/model_executor/layers/mamba/gdn/olmo_gdn_linear_attn.py
+index bc98725693..15d387976d 100644
+--- a/vllm/model_executor/layers/mamba/gdn/olmo_gdn_linear_attn.py
++++ b/vllm/model_executor/layers/mamba/gdn/olmo_gdn_linear_attn.py
+@@ -16,6 +16,8 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+ )
+ from vllm.model_executor.layers.quantization import QuantizationConfig
+ from vllm.utils.torch_utils import direct_register_custom_op
++from vllm.v1.attention.backend import AttentionBackend
++from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
+ 
+ 
+ class _SeparateBAProjection(nn.ModuleDict):
+@@ -41,6 +43,10 @@ class OlmoHybridGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
+             a_log_dtype=vllm_config.model_config.dtype,
+         )
+ 
++    def get_attn_backend(self) -> type[AttentionBackend]:
++        # Batch invariance is validated for the Qwen layer only.
++        return GDNAttentionBackend
++
+     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+         output = torch.empty_like(hidden_states)
+         torch.ops.vllm.olmo_hybrid_gdn_full_forward(hidden_states, output, self.prefix)
+diff --git a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+index 62891b5c7a..e70e3e0e89 100644
+--- a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
++++ b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+@@ -106,8 +106,10 @@ from vllm.utils.torch_utils import (
+     aux_stream,
+     direct_register_custom_op,
+ )
++from vllm.v1.attention.backend import AttentionBackend
+ from vllm.v1.attention.backends.gdn_attn import (
+     FLASHINFER_GDN_CHECKPOINT_ALIGNMENT,
++    GDNAttentionBackend,
+     GDNAttentionMetadata,
+ )
+ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+@@ -468,6 +470,16 @@ def _resolve_gdn_prefill_backend(
+     if not current_platform.is_cuda():
+         return backend, "triton"
+ 
++    if envs.VLLM_BATCH_INVARIANT:
++        # Only the FLA chunks are per-request; FlashInfer is not covered.
++        if backend not in ("auto", "triton"):
++            logger.warning_once(
++                "VLLM_BATCH_INVARIANT=1 replaces the requested GDN prefill backend "
++                "'%s' with 'triton'.",
++                backend,
++            )
++        return backend, "triton"
++
+     supports_flashinfer = False
+     supports_cutedsl = False
+ 
+@@ -848,8 +860,19 @@ class ChunkGatedDeltaRule(CustomOp):
+         return o, final_state
+ 
+ 
++class QwenGDNAttentionBackend(GDNAttentionBackend):
++    """GDN_ATTN for the Qwen layer, the only one made batch-invariant."""
++
++    @classmethod
++    def supports_batch_invariance(cls) -> bool:
++        return current_platform.is_cuda()
++
++
+ @PluggableLayer.register("qwen_gated_delta_net_attention")
+ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
++    def get_attn_backend(self) -> type[AttentionBackend]:
++        return QwenGDNAttentionBackend
++
+     def get_state_shape(
+         self,
+     ) -> tuple[tuple[int, ...], ...]:
+@@ -1072,8 +1095,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+             self._checkpoint_exporter = MambaPrefillCheckpointExporter(
+                 state_len=self.conv_kernel_size - 1
+             )
++        # Decodes must take the same kernels with or without prefills alongside.
+         self.enable_packed_recurrent_decode = (
+-            envs.VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE and self.beta_scale == 1.0
++            envs.VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE
++            and self.beta_scale == 1.0
++            and not envs.VLLM_BATCH_INVARIANT
+         )
+         # Off by default; the Qwen3.5 NVIDIA variant passes a fused gated RMS
+         # norm that reads z strided from the packed qkvz projection and
+@@ -1108,6 +1134,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+         # (ring_start, num_committed), and the non-spec decode branch decodes
+         # through fused_recurrent_gated_delta_rule_replayssm.
+         self.use_replayssm = self.cache_config.use_replayssm
++        if envs.VLLM_BATCH_INVARIANT and (self.num_spec > 0 or self.use_replayssm):
++            raise ValueError(
++                "VLLM_BATCH_INVARIANT=1 does not support speculative decoding or "
++                "ReplaySSM with GDN_ATTN layers."
++            )
+         if self.use_replayssm and (
+             reason := self._replayssm_unsupported_reason(vllm_config, self.beta_scale)
+         ):
+@@ -1173,6 +1204,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+     def get_cache_checkpoint_alignment(self) -> int | None:
+         return self._checkpoint_alignment
+ 
++    def get_prefill_chunk_alignment(self) -> int:
++        # The FLA chunks start at each prefill chunk's first token.
++        return FLA_CHUNK_SIZE if envs.VLLM_BATCH_INVARIANT else 1
++
+     @functools.cached_property
+     def _exports_checkpoints(self) -> bool:
+         # Known only once every layer is built: a Mamba layer that cannot
+@@ -2354,6 +2389,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+ 
+         # 1.2: Process the remaining part
+         conv_input_non_spec = mixed_qkv_non_spec
++        num_decode_tokens = attn_metadata.num_decode_tokens
+         prefill_post_conv = None
+         if (
+             attn_metadata.num_prefills > 0
+@@ -2363,6 +2399,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+             and gdn_prefill_conv_supported(
+                 mixed_qkv, conv_weights, conv_state, self.head_k_dim, self.head_v_dim
+             )
++            and not envs.VLLM_BATCH_INVARIANT
+         ):
+             # Pure prefill: conv + post-conv prep in one kernel.
+             assert mixed_qkv_non_spec is not None
+@@ -2387,6 +2424,37 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+                 output_g_exp=self.gdn_prefill_backend == "flashinfer",
+                 beta_scale=self.beta_scale,
+             )
++        elif attn_metadata.convolve_decodes_separately:
++            # Decodes use the decode conv kernel, as in a decode-only step.
++            assert mixed_qkv_non_spec is not None
++            assert non_spec_state_indices_tensor is not None
++            decode_in = mixed_qkv_non_spec[:num_decode_tokens]
++            mixed_qkv_non_spec = torch.cat(
++                [
++                    causal_conv1d_update(
++                        decode_in,
++                        conv_state,
++                        conv_weights,
++                        self.conv1d.bias,
++                        self.activation,
++                        conv_state_indices=non_spec_state_indices_tensor[
++                            :num_decode_tokens
++                        ],
++                        out=torch.empty_like(decode_in),
++                    ),
++                    causal_conv1d_fn(
++                        mixed_qkv_non_spec[num_decode_tokens:].transpose(0, 1),
++                        conv_weights,
++                        self.conv1d.bias,
++                        activation=self.activation,
++                        conv_states=conv_state,
++                        has_initial_state=attn_metadata.prefill_has_initial_state,
++                        cache_indices=attn_metadata.prefill_state_indices,
++                        query_start_loc=attn_metadata.prefill_query_start_loc,
++                        metadata=attn_metadata,
++                    ).transpose(0, 1),
++                ]
++            )
+         elif attn_metadata.num_prefills > 0:
+             assert mixed_qkv_non_spec is not None
+             mixed_qkv_non_spec_T = mixed_qkv_non_spec.transpose(0, 1)
+@@ -2451,7 +2519,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+             and attn_metadata.num_prefills > 0
+             and attn_metadata.num_decodes > 0
+         )
+-        num_decode_tokens = attn_metadata.num_decode_tokens
+         # AITER's fused prefill when it takes the batch (q/k/v are then raw
+         # conv output views).
+         fused_prefill = None
+diff --git a/vllm/models/qwen3_5/nvidia/ops/fused_norm_quant.py b/vllm/models/qwen3_5/nvidia/ops/fused_norm_quant.py
+index 8882d10654..53bdf86892 100644
+--- a/vllm/models/qwen3_5/nvidia/ops/fused_norm_quant.py
++++ b/vllm/models/qwen3_5/nvidia/ops/fused_norm_quant.py
+@@ -15,6 +15,7 @@ as the pre-SM80 fallback where flashinfer's norm module cannot JIT-build.
+ 
+ import torch
+ 
++import vllm.envs as envs
+ from vllm.model_executor.layers.quantization.utils.quant_utils import (
+     QuantKey,
+     kFp8Dynamic128Sym,
+@@ -285,6 +286,8 @@ def gemma_add_rms_norm_quant(
+     # on SM120) needs 8 warps above that for its row amax, not 4.
+     max_m_16_warps = 128 if quant == "nvfp4" else 384
+     large_m_warps = 8 if quant in ("fp8_token", "fp8_group128", "int8_token") else 4
++    # Batch invariance: the warp count sets a row's reduction order.
++    use_16_warps = max_m_16_warps >= M and not envs.VLLM_BATCH_INVARIANT
+     _gemma_add_rms_norm_quant_kernel[(M,)](
+         x,
+         residual if residual is not None else x,
+@@ -299,7 +302,7 @@ def gemma_add_rms_norm_quant(
+         HAS_RESIDUAL=residual is not None,
+         QUANT=quant,
+         WRITE_Y=write_y,
+-        num_warps=16 if max_m_16_warps >= M else large_m_warps,
++        num_warps=16 if use_16_warps else large_m_warps,
+         launch_pdl=current_platform.is_arch_support_pdl(),
+         # Overlaps the consumer's weight load with this kernel. Swept on
+         # GB300: ~2% win at M <= 128; the prelaunched consumer grid steals
+@@ -344,7 +347,8 @@ def gemma_add_rms_norm(
+         HAS_RESIDUAL=residual is not None,
+         QUANT="none",
+         WRITE_Y=True,
+-        num_warps=16 if M <= 384 else 4,
++        # Batch invariance: the warp count sets a row's reduction order.
++        num_warps=16 if M <= 384 and not envs.VLLM_BATCH_INVARIANT else 4,
+         launch_pdl=current_platform.is_arch_support_pdl(),
+         TRIGGER_EARLY=M <= 128,
+     )
+diff --git a/vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py b/vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py
+index 8f6ee91e7d..a989da8396 100644
+--- a/vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py
++++ b/vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py
+@@ -10,6 +10,7 @@
+ 
+ import torch
+ 
++from vllm import envs
+ from vllm.triton_utils import tl, triton
+ 
+ from .index import prepare_chunk_indices, prepare_chunk_offsets
+@@ -28,6 +29,15 @@ else:
+     _CHUNK_DELTA_H_NUM_STAGES = [2, 3, 4]
+ 
+ 
++def _prune_configs(configs, named_args, **kwargs):
++    # Batch invariance: on sm100, num_warps=4 and num_warps=2 use different
++    # MMA instructions that round differently. Cold prefills and prefix-cache
++    # hits get separate autotune keys, so each could pick a different one.
++    if envs.VLLM_BATCH_INVARIANT:
++        return [c for c in configs if c.num_warps == 4]
++    return configs
++
++
+ @triton.heuristics(
+     {
+         "USE_G": lambda args: args["g"] is not None,
+@@ -47,6 +57,7 @@ else:
+         for BV in [32, 64]
+     ],
+     key=["H", "K", "V", "BT"],
++    prune_configs_by={"early_config_prune": _prune_configs},
+     use_cuda_graph=use_cuda_graph,
+ )
+ @triton.jit(
+diff --git a/vllm/third_party/flash_linear_attention/ops/layernorm_guard.py b/vllm/third_party/flash_linear_attention/ops/layernorm_guard.py
+index dd261105d7..253c8a759e 100644
+--- a/vllm/third_party/flash_linear_attention/ops/layernorm_guard.py
++++ b/vllm/third_party/flash_linear_attention/ops/layernorm_guard.py
+@@ -20,6 +20,7 @@ import torch.nn as nn
+ import torch.nn.functional as F
+ from einops import rearrange
+ 
++from vllm import envs
+ from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
+ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+     TritonPointerInputVariant,
+@@ -178,6 +179,9 @@ def layer_norm_fwd_kernel(
+ 
+ 
+ def calc_rows_per_block(M: int, device: torch.device) -> int:
++    if envs.VLLM_BATCH_INVARIANT:
++        # The tile shape must not depend on the row count.
++        return 1
+     sm_count = num_compute_units(device.index)
+     rows_per_block = next_power_of_2(cdiv(M, 2 * sm_count))
+     rows_per_block = min(rows_per_block, 4)
+diff --git a/vllm/v1/attention/backends/gdn_attn.py b/vllm/v1/attention/backends/gdn_attn.py
+index 1506ddebf3..9dc9ea9ba2 100644
+--- a/vllm/v1/attention/backends/gdn_attn.py
++++ b/vllm/v1/attention/backends/gdn_attn.py
+@@ -8,6 +8,7 @@ from typing import Literal
+ 
+ import torch
+ 
++from vllm import envs
+ from vllm._aiter_ops import rocm_aiter_ops
+ from vllm.config import VllmConfig
+ from vllm.model_executor.layers.mamba.abstract import (
+@@ -163,6 +164,9 @@ class GDNAttentionMetadata:
+     # for AITER's fused FlyDSL prefill.
+     aiter_checkpoint_chunk_indices: torch.Tensor | None = None
+     has_initial_state: torch.Tensor | None = None
++    # Batch invariance: the conv metadata covers the prefills only, and decodes
++    # take the decode conv kernel, as in a decode-only step.
++    convolve_decodes_separately: bool = False
+ 
+     spec_query_start_loc: torch.Tensor | None = None  # shape: [num_spec_decodes + 1,]
+     non_spec_query_start_loc: torch.Tensor | None = (
+@@ -677,6 +681,12 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
+                     query_start_loc.device,
+                 )
+ 
++        convolve_decodes_separately = (
++            envs.VLLM_BATCH_INVARIANT
++            and spec_sequence_masks is None
++            and num_prefills > 0
++            and num_decodes > 0
++        )
+         if num_prefills > 0:
+             context_lens_tensor = m.compute_num_computed_tokens()
+             has_initial_state = context_lens_tensor > 0
+@@ -685,7 +695,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
+                 assert non_spec_query_start_loc_cpu is not None
+             nums_dict, batch_ptr, token_chunk_offset_ptr = (
+                 compute_causal_conv1d_metadata(
+-                    non_spec_query_start_loc_cpu,
++                    prefill_query_start_loc_cpu
++                    if convolve_decodes_separately
++                    else non_spec_query_start_loc_cpu,
+                     device=query_start_loc.device,
+                 )
+             )
+@@ -850,6 +862,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
+             flashinfer_checkpoint_plan=flashinfer_checkpoint_plan,
+             aiter_checkpoint_chunk_indices=aiter_checkpoint_chunk_indices,
+             has_initial_state=has_initial_state,
++            convolve_decodes_separately=convolve_decodes_separately,
+             chunk_indices=chunk_indices,
+             chunk_offsets=chunk_offsets,
+             prefill_query_start_loc=prefill_query_start_loc,
+diff --git a/vllm/v1/core/sched/pp_utils.py b/vllm/v1/core/sched/pp_utils.py
+index 7a7c4c57bd..20adc188a4 100644
+--- a/vllm/v1/core/sched/pp_utils.py
++++ b/vllm/v1/core/sched/pp_utils.py
+@@ -31,6 +31,7 @@ class PPMicrobatchCap:
+             or not config.enable_chunked_prefill
+             or config.disable_chunked_mm_input
+             or scheduler.need_mamba_block_aligned_split
++            or scheduler.prefill_chunk_alignment > 1
+         ):
+             return None
+         return cls(scheduler, pp_size, config.pp_microbatch_min_tokens)
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 89263613d8..09d65b460f 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -467,14 +467,17 @@ class Scheduler(SchedulerInterface):
+         self.need_mamba_block_aligned_split = (
+             self.has_mamba_layers and self.cache_config.enable_prefix_caching
+         )
+-        self.pp_microbatch_cap = PPMicrobatchCap.create(
+-            self, self.parallel_config.pipeline_parallel_size
+-        )
+         mamba_params = [
+             group.manager_config.params
+             for group in kv_cache_config.kv_cache_groups
+             if isinstance(group.manager_config.params, MambaManager.Params)
+         ]
++        self.prefill_chunk_alignment = max(
++            (p.prefill_chunk_alignment for p in mamba_params), default=1
++        )
++        self.pp_microbatch_cap = PPMicrobatchCap.create(
++            self, self.parallel_config.pipeline_parallel_size
++        )
+         self.mamba_has_prefill_checkpoint_blocks = bool(mamba_params) and all(
+             p.num_prefill_checkpoint_blocks > 0 for p in mamba_params
+         )
+@@ -496,6 +499,8 @@ class Scheduler(SchedulerInterface):
+             and self.hash_block_size < self.block_size
+             and self.kv_cache_manager.coordinator.enable_partial_hash_hits
+         )
++        if self.prefill_chunk_alignment > 1:
++            self._validate_prefill_chunk_alignment()
+         # Only split at shared-prefix junctions the manager can publish.
+         self.mamba_shared_prefix_checkpoint = (
+             self.mamba_partial_cache_hit
+@@ -598,6 +603,46 @@ class Scheduler(SchedulerInterface):
+             1, request.num_output_placeholder_steps * self.num_sampled_tokens_per_step
+         )
+ 
++    def _validate_prefill_chunk_alignment(self) -> None:
++        """Reject configs under which an aligned prefill could never advance."""
++        alignment = self.prefill_chunk_alignment
++        config = self.scheduler_config
++        # Beside a decode per other request, one aligned chunk plus the token
++        # that `_clip_prefill_chunk_end` keeps with it must fit.
++        min_budget = alignment + self.max_num_running_reqs
++        if self.max_num_scheduled_tokens < min_budget:
++            raise ValueError(
++                f"Prefill chunks aligned to {alignment} tokens need "
++                f"max_num_batched_tokens >= {min_budget} with "
++                f"max_num_seqs={self.max_num_running_reqs}."
++            )
++        if 0 < config.long_prefill_token_threshold <= alignment:
++            raise ValueError(
++                "long_prefill_token_threshold must be above the prefill chunk "
++                f"alignment ({alignment})."
++            )
++        if config.disable_chunked_mm_input:
++            raise ValueError(
++                "disable_chunked_mm_input is not supported with a prefill chunk "
++                "alignment."
++            )
++        if self.need_mamba_block_aligned_split:
++            cache_grid = (
++                self.hash_block_size
++                if self.mamba_partial_cache_hit
++                else self.block_size
++            )
++            # Without internal checkpoints a chunk could have to stop one token
++            # before the prompt's end.
++            if (
++                cache_grid % alignment != 0
++                or not self.mamba_has_prefill_checkpoint_blocks
++            ):
++                raise ValueError(
++                    f"Prefix caching every {cache_grid} tokens does not fit the "
++                    f"prefill chunk alignment ({alignment})."
++                )
++
+     def _mamba_block_aligned_split(
+         self,
+         request: Request,
+@@ -724,14 +769,14 @@ class Scheduler(SchedulerInterface):
+         )
+         return blocks, num_local, shared_prefix_boundary, False
+ 
+-    def _reserve_prefill_lookahead(
++    def _clip_prefill_chunk_end(
+         self,
+         request: Request,
+         num_computed_tokens: int,
+         num_new_tokens: int,
+     ) -> int:
+         """Never end a prefill chunk within num_prefill_lookahead of the
+-        prefill end.
++        prefill end, nor off prefill_chunk_alignment.
+ 
+         At a chunked-prefill boundary, the multi-module MTP drafter consumes
+         the next num_prefill_lookahead known prefill tokens as draft inputs. A
+@@ -739,10 +784,19 @@ class Scheduler(SchedulerInterface):
+         sampled drafts, permanently polluting the trailing modules' KV caches.
+         Either finish the prefill or leave at least num_prefill_lookahead for
+         the next chunk. No-op for eagle-family drafters (lookahead 1).
++
++        Under an alignment, the last chunk also keeps at least two tokens: a
++        one-token chunk runs as a decode, on other kernels than a prefill.
+         """
+         remaining = request.num_tokens - num_computed_tokens - num_new_tokens
+         if 0 < remaining < self.num_prefill_lookahead:
+             num_new_tokens -= self.num_prefill_lookahead - remaining
++        if remaining > 0 and self.prefill_chunk_alignment > 1:
++            end = num_computed_tokens + num_new_tokens
++            end -= end % self.prefill_chunk_alignment
++            if end == request.num_tokens - 1:
++                end -= self.prefill_chunk_alignment
++            num_new_tokens = end - num_computed_tokens
+         return max(num_new_tokens, 0)
+ 
+     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+@@ -902,9 +956,7 @@ class Scheduler(SchedulerInterface):
+                     publication_inputs=publication_inputs,
+                 )
+ 
+-            # Multi-module MTP: avoid ending a prefill chunk within
+-            # num_prefill_lookahead of the prefill end.
+-            num_new_tokens = self._reserve_prefill_lookahead(
++            num_new_tokens = self._clip_prefill_chunk_end(
+                 request, request.num_computed_tokens, num_new_tokens
+             )
+ 
+@@ -1211,6 +1263,12 @@ class Scheduler(SchedulerInterface):
+                         if self.aux_output_connector is not None
+                         else None
+                     )
++                    if self.prefill_chunk_alignment > 1:
++                        # No one-token last chunk, as in _clip_prefill_chunk_end.
++                        max_cache_hit_length = request.get_max_cache_hit_length(
++                            max_cache_hit_length
++                        )
++                        max_cache_hit_length = max(0, max_cache_hit_length - 1)
+                     (
+                         new_computed_blocks,
+                         num_new_local_computed_tokens,
+@@ -1511,9 +1569,7 @@ class Scheduler(SchedulerInterface):
+                             publication_inputs=publication_inputs,
+                         )
+ 
+-                    # Multi-module MTP: avoid ending a prefill chunk within
+-                    # num_prefill_lookahead of the prefill end.
+-                    num_new_tokens = self._reserve_prefill_lookahead(
++                    num_new_tokens = self._clip_prefill_chunk_end(
+                         request, num_computed_tokens, num_new_tokens
+                     )
+ 
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index 25be2068fb..df31d3a092 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -1961,6 +1961,7 @@ class MambaManager(SingleTypeKVCacheManager):
+         num_speculative_blocks: int = 0
+         num_prefill_checkpoint_blocks: int = 0
+         prefill_checkpoint_alignment: int | None = None
++        prefill_chunk_alignment: int = 1
+ 
+     block_table_token_alignment: ClassVar[int | None] = None
+ 

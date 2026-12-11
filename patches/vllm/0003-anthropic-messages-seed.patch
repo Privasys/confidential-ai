@@ -16,9 +16,11 @@ vLLM-specific fields that are not in the Anthropic spec (`cache_salt`,
 
 Pure Python, no behaviour change for a request that omits it.
 
+diff --git a/vllm/entrypoints/anthropic/protocol.py b/vllm/entrypoints/anthropic/protocol.py
+index 7d592371bf..293542bb38 100644
 --- a/vllm/entrypoints/anthropic/protocol.py
 +++ b/vllm/entrypoints/anthropic/protocol.py
-@@ -287,6 +287,13 @@
+@@ -289,6 +289,13 @@ class AnthropicMessagesRequest(BaseModel):
      top_p: float | None = None
  
      # vLLM-specific fields that are not in Anthropic spec
@@ -32,9 +34,11 @@ Pure Python, no behaviour change for a request that omits it.
      mm_payload: MMPayload = Field(
          default="tensors",
          description=(
+diff --git a/vllm/entrypoints/anthropic/serving.py b/vllm/entrypoints/anthropic/serving.py
+index 78a13ed0b7..a7c8edee99 100644
 --- a/vllm/entrypoints/anthropic/serving.py
 +++ b/vllm/entrypoints/anthropic/serving.py
-@@ -723,6 +723,7 @@
+@@ -723,6 +723,7 @@ class AnthropicServingMessages(OpenAIServingChat):
              temperature=anthropic_request.temperature,
              top_p=anthropic_request.top_p,
              top_k=anthropic_request.top_k,

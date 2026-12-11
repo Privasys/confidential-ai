@@ -1,0 +1,30 @@
+Batch invariance for the Qwen4 PLE short conv: Privasys/vllm
+ple-batch-invariance (22664dc222), runtime file only; the file is identical at
+962c5de108 (the wheel's commit) and the branch's base.
+
+Qwen4's PLE layer runs on PleShortConvAttentionBackend, which refused batch
+invariance, so with VLLM_BATCH_INVARIANT=1 (set for every engine in this
+image) a Qwen4 model could not start. The path is batch invariant as
+written: ple_conv runs one program per token and sums its dilated window in
+a fixed order in fp32, with no reduction across tokens or requests, and a
+decode reads from the conv state exactly the inputs a prefill reads. The
+branch adds test_ple_conv_batch_invariant (alone, batched, split prefill:
+same bits).
+
+diff --git a/vllm/v1/attention/backends/short_conv_attn.py b/vllm/v1/attention/backends/short_conv_attn.py
+index 41bd7c3386..210b75a411 100644
+--- a/vllm/v1/attention/backends/short_conv_attn.py
++++ b/vllm/v1/attention/backends/short_conv_attn.py
+@@ -152,8 +152,10 @@ class PleShortConvAttentionBackend(ShortConvAttentionBackend):
+ 
+     @classmethod
+     def supports_batch_invariance(cls) -> bool:
+-        # The dilated PLE conv path has not been validated.
+-        return False
++        # ple_conv runs one program per token and sums its dilated window in a
++        # fixed order, with no reduction across tokens or requests, and its
++        # decode path reads from the state exactly the inputs a prefill reads.
++        return True
+ 
+ 
+ class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):

@@ -3,6 +3,7 @@ package models
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -41,6 +42,13 @@ func TestNormalizeAppliesRecipes(t *testing.T) {
 	q := g.normalizeRequest(LoadRequest{Model: "qwen36-35b-a3b-fp8"})
 	if q.ReasoningParser != "qwen3" || q.ToolCallParser != "qwen3_coder" || !q.EnableAutoToolChoice {
 		t.Errorf("qwen recipe not applied in normalize: %+v", q)
+	}
+	q4 := g.normalizeRequest(LoadRequest{Model: "Qwen/Qwen4-35B-A3B-FP8"})
+	if q4.ReasoningParser != "qwen4" || q4.ToolCallParser != "qwen4" || !q4.EnableAutoToolChoice || !q4.TrustRemoteCode || q4.EnableThinking {
+		t.Errorf("qwen4 recipe not applied in normalize: %+v", q4)
+	}
+	if args := buildVLLMArgs(q4, "Qwen/Qwen4-35B-A3B-FP8", 18000); !slices.Contains(args, "--trust-remote-code") {
+		t.Errorf("qwen4 args lack --trust-remote-code: %v", args)
 	}
 	r := NewManager(TaskRerank, t.TempDir(), 18002, "", "")
 	rr := r.normalizeRequest(LoadRequest{Model: "qwen3-reranker-06b"})

@@ -1,0 +1,31 @@
+Register the image's vendored Qwen4 tokenizer before any tokenizer loads.
+
+Qwen4's chat encoding is Python published with the checkpoint
+(tokenization_qwen4.py, encoding_qwen4.py), and vLLM's qwen4 tokenizer mode
+needs that class. Running it from the downloaded snapshot needs
+--trust-remote-code, which would also execute any other auto_map in a
+snapshot, inside the enclave and outside the image measurement. Instead the
+two files are vendored into the image (third_party/qwen4-tokenizer, pinned to the
+checkpoint's revision 96ea0a85, unchanged) as the package
+privasys_qwen4_tokenizer, whose import registers Qwen4Tokenizer with
+transformers. This module is imported by every vLLM process that loads a
+tokenizer, so the registration is always in place; the vendored tokenizer
+directory (/opt/qwen4-tokenizer, no auto_map) then resolves to it with
+trust_remote_code=False. The import is unconditional: an image without the
+package fails at start instead of silently falling back.
+
+diff --git a/vllm/tokenizers/hf.py b/vllm/tokenizers/hf.py
+index bdd939529c..2808d95549 100644
+--- a/vllm/tokenizers/hf.py
++++ b/vllm/tokenizers/hf.py
+@@ -8,6 +8,10 @@ from typing import TypeAlias, TypeVar
+ 
+ from transformers import AutoTokenizer, BatchEncoding, PythonBackend, TokenizersBackend
+ 
++# privasys: registers the image's vendored Qwen4Tokenizer with transformers,
++# so the qwen4 tokenizer mode loads it without --trust-remote-code.
++import privasys_qwen4_tokenizer  # noqa: F401, E402
++
+ from vllm.transformers_utils.config import get_sentence_transformer_tokenizer_config
+ 
+ from .protocol import TokenizerLike

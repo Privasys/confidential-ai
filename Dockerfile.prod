@@ -138,13 +138,42 @@ ENV UV_BREAK_SYSTEM_PACKAGES=1
 # "flashinfer.jit_cache.providers" entry point, so the wrapper plus the H100
 # provider (sm90a) is complete for this image; both go in with --no-deps in
 # a second step, which keeps the five other generations' kernels out.
-RUN pip3 install --no-cache-dir --break-system-packages uv && \
-    uv pip install --system --torch-backend=cu130 \
-      "https://wheels.vllm.ai/962c5de1081ab97b019db1f07b8ad1a934f559f6/vllm-0.35.0rc1.dev840%2Bg962c5de10-cp38-abi3-manylinux_2_28_x86_64.whl" \
-      "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6.post1/flashinfer_cubin-0.7.6.post1-py3-none-any.whl" && \
-    uv pip install --system --no-deps \
-      "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6.post1/flashinfer_jit_cache-0.7.6.post1+cu130-cp39-abi3-manylinux_2_28_x86_64.whl" \
-      "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6.post1/flashinfer_jit_cache_sm90a-0.7.6.post1+cu130-cp39-abi3-manylinux_2_28_x86_64.whl" && \
+# Supply chain: every artifact fetched here is checked against a SHA-256
+# written in this file before it is installed, and the build fails on any
+# mismatch. vLLM's per-commit wheel is not a release asset (it is what vLLM's
+# CI publishes at wheels.vllm.ai and the index carries no hash), so the pin is
+# the only thing tying it to what was reviewed; the FlashInfer pins equal the
+# digests GitHub reports for the release assets. uv itself is pinned by
+# version and hash through pip --require-hashes. What uv then resolves from
+# PyPI for vLLM's own requirements (torch and the rest) is not hash-pinned.
+ARG UV_VERSION=0.13.14
+ARG UV_SHA256=85c4e2d5f0523ada5960ac12795462083e0b5a28a32498637563704d7bff4632
+ARG VLLM_WHEEL_URL=https://wheels.vllm.ai/962c5de1081ab97b019db1f07b8ad1a934f559f6/vllm-0.35.0rc1.dev840%2Bg962c5de10-cp38-abi3-manylinux_2_28_x86_64.whl
+ARG VLLM_WHEEL=vllm-0.35.0rc1.dev840+g962c5de10-cp38-abi3-manylinux_2_28_x86_64.whl
+ARG VLLM_WHEEL_SHA256=8df5369fc7831b89ce22d74c8aa1364ba4465bd1ec1c7dfb1f8deb9916e23042
+ARG FI=https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6.post1
+ARG FI_CUBIN=flashinfer_cubin-0.7.6.post1-py3-none-any.whl
+ARG FI_CUBIN_SHA256=7ff64fe6c98280d915f84e2b25b5f9320d51e7b1eccb14002bd9a2173413e72d
+ARG FI_JIT=flashinfer_jit_cache-0.7.6.post1+cu130-cp39-abi3-manylinux_2_28_x86_64.whl
+ARG FI_JIT_SHA256=85b8e689e0fb087bd36459b1ed293a7298b584b20620b01dac7b86188f7809fb
+ARG FI_JIT_SM90A=flashinfer_jit_cache_sm90a-0.7.6.post1+cu130-cp39-abi3-manylinux_2_28_x86_64.whl
+ARG FI_JIT_SM90A_SHA256=37e1ab6b0db53e4863c40a8b06f13434aba3bbb645c2b02b93230fc80fe5b4c0
+RUN set -eu && \
+    echo "uv==${UV_VERSION} --hash=sha256:${UV_SHA256}" > /tmp/uv-requirements.txt && \
+    pip3 install --no-cache-dir --break-system-packages --require-hashes -r /tmp/uv-requirements.txt && \
+    mkdir -p /tmp/wheels && cd /tmp/wheels && \
+    curl -fsSL -o "${VLLM_WHEEL}" "${VLLM_WHEEL_URL}" && \
+    curl -fsSL -o "${FI_CUBIN}" "${FI}/${FI_CUBIN}" && \
+    curl -fsSL -o "${FI_JIT}" "${FI}/${FI_JIT}" && \
+    curl -fsSL -o "${FI_JIT_SM90A}" "${FI}/${FI_JIT_SM90A}" && \
+    printf '%s  %s\n' \
+      "${VLLM_WHEEL_SHA256}" "${VLLM_WHEEL}" \
+      "${FI_CUBIN_SHA256}" "${FI_CUBIN}" \
+      "${FI_JIT_SHA256}" "${FI_JIT}" \
+      "${FI_JIT_SM90A_SHA256}" "${FI_JIT_SM90A}" | sha256sum -c - && \
+    uv pip install --system --torch-backend=cu130 "./${VLLM_WHEEL}" "./${FI_CUBIN}" && \
+    uv pip install --system --no-deps "./${FI_JIT}" "./${FI_JIT_SM90A}" && \
+    cd / && rm -rf /tmp/wheels /tmp/uv-requirements.txt && \
     python3 -c "import flashinfer_jit_cache as j; p=j.get_jit_cache_providers(); assert any('sm90a' in x.cuda_architectures for x in p), p; print('flashinfer jit-cache providers:', [x.provider_id for x in p])"
 
 # Batch invariance for the GDN (Qwen3.5/3.6) path. vLLM's VLLM_BATCH_INVARIANT
@@ -193,21 +222,46 @@ RUN pip3 install --no-cache-dir --break-system-packages uv && \
 #   0006: Privasys/vllm ple-batch-invariance: Qwen4's PLE short conv claims
 #         batch invariance (it is per-token as written), without which a
 #         Qwen4 engine refuses to start under VLLM_BATCH_INVARIANT=1.
+#   0007: vllm/tokenizers/hf.py imports the vendored Qwen4 tokenizer package
+#         (below), so the qwen4 tokenizer mode works without
+#         --trust-remote-code.
+#
+# Qwen4's chat encoding is Python published with the checkpoint. It is
+# vendored here (third_party/qwen4-tokenizer: tokenization_qwen4.py and
+# encoding_qwen4.py unchanged from Qwen/Qwen4-35B-A3B-FP8 revision
+# 96ea0a8503cae69ab63ba4710bce595e50d2998e, Apache-2.0) so the image
+# measurement covers it, and vLLM never runs with --trust-remote-code: an
+# auto_map in a downloaded snapshot is never executed. The vocabulary file is
+# fetched from that revision and checked by hash. The load check below proves
+# the vendored directory resolves to the vendored class with
+# trust_remote_code=False and encodes the README example of the model card.
+COPY third_party/qwen4-tokenizer/privasys_qwen4_tokenizer/ /usr/local/lib/python3.12/dist-packages/privasys_qwen4_tokenizer/
+COPY third_party/qwen4-tokenizer/data/ /opt/qwen4-tokenizer/
+COPY third_party/qwen4-tokenizer/LICENSE /opt/qwen4-tokenizer/LICENSE
+ARG QWEN4_TIKTOKEN_URL=https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/96ea0a8503cae69ab63ba4710bce595e50d2998e/tiktoken.model
+ARG QWEN4_TIKTOKEN_SHA256=8dde380a6405e935f5de16a99eb61c824f3f814dd1ed298784c72babb7a03cdd
+RUN set -eu && \
+    curl -fsSL -o /opt/qwen4-tokenizer/tiktoken.model "${QWEN4_TIKTOKEN_URL}" && \
+    echo "${QWEN4_TIKTOKEN_SHA256}  /opt/qwen4-tokenizer/tiktoken.model" | sha256sum -c - && \
+    python3 -c "import privasys_qwen4_tokenizer; from transformers import AutoTokenizer; t = AutoTokenizer.from_pretrained('/opt/qwen4-tokenizer', trust_remote_code=False); assert type(t).__module__ == 'privasys_qwen4_tokenizer.tokenization_qwen4', type(t); ids = t.apply_chat_template([{'role': 'user', 'content': 'Write a Python function to merge two sorted linked lists. <think>'}], tools=[], add_generation_prompt=True, tokenize=True, return_dict=True, reasoning_effort='high', preserve_thinking=True)['input_ids']; ids = ids[0] if isinstance(ids[0], list) else ids; assert ids[:20] == [248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198, 7734, 264, 12654, 709], ids[:20]; print('vendored Qwen4 tokenizer OK')"
+
 COPY patches/vllm/ /opt/vllm-patches/
 RUN cd /usr/local/lib/python3.12/dist-packages && \
     for p in /opt/vllm-patches/0001-gdn-batch-invariance-pr69488.patch \
              /opt/vllm-patches/0003-anthropic-messages-seed.patch \
              /opt/vllm-patches/0005-simple-cpu-offload-unpinned-under-cc.patch \
-             /opt/vllm-patches/0006-ple-short-conv-batch-invariance.patch; do \
+             /opt/vllm-patches/0006-ple-short-conv-batch-invariance.patch \
+             /opt/vllm-patches/0007-vendored-qwen4-tokenizer.patch; do \
       patch -p1 --forward --no-backup-if-mismatch < "$p" || exit 1; \
     done && \
-    python3 -c "import ast,pathlib; [ast.parse(pathlib.Path(f).read_text()) for f in ('vllm/entrypoints/anthropic/protocol.py','vllm/entrypoints/anthropic/serving.py','vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py','vllm/model_executor/layers/mamba/abstract.py','vllm/v1/attention/backends/gdn_attn.py','vllm/v1/core/sched/scheduler.py','vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py','vllm/v1/simple_kv_offload/worker.py','vllm/v1/attention/backends/short_conv_attn.py')]; print('vllm patches applied')" && \
+    python3 -c "import ast,pathlib; [ast.parse(pathlib.Path(f).read_text()) for f in ('vllm/entrypoints/anthropic/protocol.py','vllm/entrypoints/anthropic/serving.py','vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py','vllm/model_executor/layers/mamba/abstract.py','vllm/v1/attention/backends/gdn_attn.py','vllm/v1/core/sched/scheduler.py','vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py','vllm/v1/simple_kv_offload/worker.py','vllm/v1/attention/backends/short_conv_attn.py','vllm/tokenizers/hf.py')]; print('vllm patches applied')" && \
     grep -q 'return backend, "triton"' vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py && \
     grep -q "seed=anthropic_request.seed" vllm/entrypoints/anthropic/serving.py && \
     grep -q "_validate_prefill_chunk_alignment" vllm/v1/core/sched/scheduler.py && \
     grep -q "_prune_configs" vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py && \
     grep -q "CPU offload buffers" vllm/v1/simple_kv_offload/worker.py && \
-    grep -q "decode path reads from the state exactly" vllm/v1/attention/backends/short_conv_attn.py
+    grep -q "decode path reads from the state exactly" vllm/v1/attention/backends/short_conv_attn.py && \
+    grep -q "^import privasys_qwen4_tokenizer" vllm/tokenizers/hf.py
 
 # Every engine this image starts runs batch-invariant: a request's tokens no
 # longer depend on what else vLLM batched with it, so the same seed, prompt
@@ -258,11 +312,11 @@ PYEOF
 
 # Bake the official Gemma 4 chat template into the image so the
 # manager can reference it by short name (--chat-template gemma4
-# resolves here). Pinned to the exact vLLM release tag for
-# reproducibility.
+# resolves here). Pinned to the vLLM commit of the wheel and by hash.
 RUN mkdir -p /opt/vllm-templates && \
     curl -fsSL -o /opt/vllm-templates/tool_chat_template_gemma4.jinja \
-      https://raw.githubusercontent.com/vllm-project/vllm/962c5de1081ab97b019db1f07b8ad1a934f559f6/examples/tool_chat_template_gemma4.jinja
+      https://raw.githubusercontent.com/vllm-project/vllm/962c5de1081ab97b019db1f07b8ad1a934f559f6/examples/tool_chat_template_gemma4.jinja && \
+    echo "afdbb2abe3667ccde95cc2f86919f05370339399bab5f750950a4390523b8927  /opt/vllm-templates/tool_chat_template_gemma4.jinja" | sha256sum -c -
 
 COPY --from=builder /confidential-ai /usr/local/bin/confidential-ai
 COPY scripts/entrypoint.sh /opt/confidential-ai/entrypoint.sh

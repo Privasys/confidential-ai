@@ -44,11 +44,15 @@ func TestNormalizeAppliesRecipes(t *testing.T) {
 		t.Errorf("qwen recipe not applied in normalize: %+v", q)
 	}
 	q4 := g.normalizeRequest(LoadRequest{Model: "Qwen/Qwen4-35B-A3B-FP8"})
-	if q4.ReasoningParser != "qwen4" || q4.ToolCallParser != "qwen4" || !q4.EnableAutoToolChoice || !q4.TrustRemoteCode || q4.EnableThinking {
+	if q4.ReasoningParser != "qwen4" || q4.ToolCallParser != "qwen4" || !q4.EnableAutoToolChoice || q4.Tokenizer != Qwen4TokenizerDir || q4.EnableThinking {
 		t.Errorf("qwen4 recipe not applied in normalize: %+v", q4)
 	}
-	if args := buildVLLMArgs(q4, "Qwen/Qwen4-35B-A3B-FP8", 18000); !slices.Contains(args, "--trust-remote-code") {
-		t.Errorf("qwen4 args lack --trust-remote-code: %v", args)
+	args := buildVLLMArgs(q4, "Qwen/Qwen4-35B-A3B-FP8", 18000)
+	if i := slices.Index(args, "--tokenizer"); i < 0 || i+1 >= len(args) || args[i+1] != Qwen4TokenizerDir {
+		t.Errorf("qwen4 args lack --tokenizer %s: %v", Qwen4TokenizerDir, args)
+	}
+	if slices.Contains(args, "--trust-remote-code") {
+		t.Errorf("qwen4 args must not trust remote code: %v", args)
 	}
 	r := NewManager(TaskRerank, t.TempDir(), 18002, "", "")
 	rr := r.normalizeRequest(LoadRequest{Model: "qwen3-reranker-06b"})

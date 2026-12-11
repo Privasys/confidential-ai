@@ -1,0 +1,4 @@
+# Vendored upstream files are kept byte for byte (some use CRLF).
+third_party/qwen4-tokenizer/privasys_qwen4_tokenizer/encoding_qwen4.py -text
+third_party/qwen4-tokenizer/privasys_qwen4_tokenizer/tokenization_qwen4.py -text
+third_party/qwen4-tokenizer/LICENSE -text

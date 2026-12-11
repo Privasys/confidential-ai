@@ -228,13 +228,14 @@ type LoadRequest struct {
 	// text-only; a future vision deployment sets this true explicitly.
 	EnableMultimodal bool `json:"enable_multimodal,omitempty"`
 
-	// TrustRemoteCode passes `--trust-remote-code`. Qwen4 needs it: its
-	// chat encoding is the checkpoint's own tokenization_qwen4.py and
-	// encoding_qwen4.py (the Jinja template in tokenizer-compat/ is for
-	// backward compatibility only, and vLLM's qwen4 tokenizer mode refuses
-	// it). That code is part of the snapshot fetchFullSnapshot downloads, so
-	// the model digest this deployment reports covers the exact files run.
-	TrustRemoteCode bool `json:"trust_remote_code,omitempty"`
+	// Tokenizer passes `--tokenizer`: a directory in the image to load the
+	// tokenizer from instead of the checkpoint. Qwen4's chat encoding is
+	// Python published with the checkpoint (tokenization_qwen4.py,
+	// encoding_qwen4.py); the image vendors it at /opt/qwen4-tokenizer
+	// (Dockerfile.prod, third_party/qwen4-tokenizer) so the image measurement
+	// covers it and vLLM never runs with --trust-remote-code, which would
+	// execute any auto_map of a downloaded snapshot inside the enclave.
+	Tokenizer string `json:"tokenizer,omitempty"`
 }
 
 // Status is the response for GET /v1/models/status.
@@ -535,7 +536,9 @@ func (m *Manager) normalizeRequest(req LoadRequest) LoadRequest {
 			req.ToolCallParser = "qwen4"
 			req.EnableAutoToolChoice = true
 		}
-		req.TrustRemoteCode = true
+		if req.Tokenizer == "" {
+			req.Tokenizer = Qwen4TokenizerDir
+		}
 		// No enable_thinking default: Qwen4 thinks at "high" unless asked
 		// otherwise, and a forced enable_thinking=true conflicts with a
 		// caller's reasoning_effort "off" (the encoder refuses the pair).
@@ -554,6 +557,10 @@ func (m *Manager) normalizeRequest(req LoadRequest) LoadRequest {
 	}
 	return req
 }
+
+// Qwen4TokenizerDir is the vendored Qwen4 tokenizer baked into the prod
+// image (see LoadRequest.Tokenizer).
+const Qwen4TokenizerDir = "/opt/qwen4-tokenizer"
 
 // Load starts loading a model. Idempotent on the FULL effective request:
 // re-delivering the identical configuration (e.g. the orchestrator
@@ -1268,8 +1275,8 @@ func buildVLLMArgs(req LoadRequest, modelPath string, port int) []string {
 	if req.EnableAutoToolChoice {
 		args = append(args, "--enable-auto-tool-choice")
 	}
-	if req.TrustRemoteCode {
-		args = append(args, "--trust-remote-code")
+	if req.Tokenizer != "" {
+		args = append(args, "--tokenizer", req.Tokenizer)
 	}
 	if req.ChatTemplate != "" {
 		// Convenience: shorthand like "gemma4" resolves to the official

@@ -236,6 +236,13 @@ type LoadRequest struct {
 	// covers it and vLLM never runs with --trust-remote-code, which would
 	// execute any auto_map of a downloaded snapshot inside the enclave.
 	Tokenizer string `json:"tokenizer,omitempty"`
+
+	// ReasoningEffortMap passes `--reasoning-effort-map` (JSON): it rewrites
+	// a request's reasoning_effort to a level the chat template supports.
+	// Qwen4's encoder takes only off, low, high and xhigh, while the OpenAI
+	// wire (and vLLM) also allow minimal, medium and max, so a client sending
+	// the common "medium" would otherwise be refused.
+	ReasoningEffortMap string `json:"reasoning_effort_map,omitempty"`
 }
 
 // Status is the response for GET /v1/models/status.
@@ -539,6 +546,9 @@ func (m *Manager) normalizeRequest(req LoadRequest) LoadRequest {
 		if req.Tokenizer == "" {
 			req.Tokenizer = Qwen4TokenizerDir
 		}
+		if req.ReasoningEffortMap == "" {
+			req.ReasoningEffortMap = Qwen4ReasoningEffortMap
+		}
 		// No enable_thinking default: Qwen4 thinks at "high" unless asked
 		// otherwise, and a forced enable_thinking=true conflicts with a
 		// caller's reasoning_effort "off" (the encoder refuses the pair).
@@ -561,6 +571,10 @@ func (m *Manager) normalizeRequest(req LoadRequest) LoadRequest {
 // Qwen4TokenizerDir is the vendored Qwen4 tokenizer baked into the prod
 // image (see LoadRequest.Tokenizer).
 const Qwen4TokenizerDir = "/opt/qwen4-tokenizer"
+
+// Qwen4ReasoningEffortMap folds the OpenAI reasoning_effort levels onto the
+// four Qwen4's encoder accepts (off, low, high, xhigh).
+const Qwen4ReasoningEffortMap = `{"none": "off", "minimal": "low", "medium": "high", "max": "xhigh"}`
 
 // Load starts loading a model. Idempotent on the FULL effective request:
 // re-delivering the identical configuration (e.g. the orchestrator
@@ -1277,6 +1291,9 @@ func buildVLLMArgs(req LoadRequest, modelPath string, port int) []string {
 	}
 	if req.Tokenizer != "" {
 		args = append(args, "--tokenizer", req.Tokenizer)
+	}
+	if req.ReasoningEffortMap != "" {
+		args = append(args, "--reasoning-effort-map", req.ReasoningEffortMap)
 	}
 	if req.ChatTemplate != "" {
 		// Convenience: shorthand like "gemma4" resolves to the official

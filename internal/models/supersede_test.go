@@ -51,6 +51,9 @@ func TestNormalizeAppliesRecipes(t *testing.T) {
 	if i := slices.Index(args, "--tokenizer"); i < 0 || i+1 >= len(args) || args[i+1] != Qwen4TokenizerDir {
 		t.Errorf("qwen4 args lack --tokenizer %s: %v", Qwen4TokenizerDir, args)
 	}
+	if i := slices.Index(args, "--reasoning-effort-map"); i < 0 || i+1 >= len(args) || args[i+1] != Qwen4ReasoningEffortMap {
+		t.Errorf("qwen4 args lack --reasoning-effort-map: %v", args)
+	}
 	if slices.Contains(args, "--trust-remote-code") {
 		t.Errorf("qwen4 args must not trust remote code: %v", args)
 	}

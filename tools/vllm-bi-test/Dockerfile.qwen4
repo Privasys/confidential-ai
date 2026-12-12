@@ -6,10 +6,14 @@
 ARG CAI_IMAGE=ghcr.io/privasys/confidential-ai@sha256:7c8940b6c60d91bd2f8a6a52092fad18c6123b7ab795a8f84914bf67932e171d
 FROM ${CAI_IMAGE}
 
-RUN pip3 install --no-cache-dir --break-system-packages \
-      pytest pytest-asyncio pytest-timeout tblib cloudpickle httpx requests
+# Exact versions with hashes; everything else the tests import (cloudpickle,
+# httpx, requests, packaging, ...) is already in the image from vLLM's lock.
+COPY requirements-qwen4.txt /tmp/requirements-qwen4.txt
+RUN pip3 install --no-cache-dir --break-system-packages --require-hashes --no-deps \
+      -r /tmp/requirements-qwen4.txt && \
+    python3 -c "import pytest, pytest_asyncio, pytest_timeout, tblib, cloudpickle, httpx, requests; print('test tools OK')"
 
-# Privasys/vllm qwen4-batch-invariance (set by the workflow from the branch head).
+# Privasys/vllm qwen4-batch-invariance, the reviewed commit (pinned in the workflow).
 ARG Q4_HEAD
 RUN test -n "${Q4_HEAD}" && \
     mkdir -p /opt/vllm-src && \

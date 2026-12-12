@@ -23,7 +23,7 @@ RUN test -n "${Q4_HEAD}" && \
     test -f /opt/vllm-src/tests/models/qwen4_exp/test_qsa_batch_invariance.py && \
     python3 -c "import vllm.models.qwen4_exp.nvidia.ops.qsa_indexer as m; assert hasattr(m, '_batch_invariant_topk')"
 
-COPY --chmod=755 serve.py run-qwen4.sh /opt/bi-test/
+COPY --chmod=755 serve.py run-qwen4.sh memcap.py /opt/bi-test/
 LABEL org.opencontainers.image.source="https://github.com/Privasys/vllm"
 LABEL ai.privasys.devices="/dev/nvidia0,/dev/nvidiactl,/dev/nvidia-uvm,/dev/nvidia-uvm-tools"
 ENTRYPOINT ["/opt/bi-test/run-qwen4.sh"]

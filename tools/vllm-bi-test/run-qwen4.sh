@@ -9,6 +9,10 @@ mkdir -p "$HOME"
 # image, so `import vllm` resolves to the patched installed package.
 export PYTHONPATH=/opt/vllm-src
 export PYTHONSAFEPATH=1
+# memcap.py (a pytest plugin in /opt/bi-test) caps each test process at 3 GiB
+# of CUDA memory, well inside what CAI leaves free on the H100.
+export PYTHONPATH=$PYTHONPATH:/opt/bi-test
+export PYTEST_ADDOPTS="-p memcap"
 LOGS=/data/logs
 mkdir -p "$LOGS"
 python3 /opt/bi-test/serve.py "$LOGS" "${PORT:-8080}" &

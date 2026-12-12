@@ -1167,6 +1167,11 @@ type loadPayload struct {
 	// RerankModel is the canonical slug served behind /v1/rerank
 	// (loaded as sequence classification with `--task score`).
 	RerankModel string `json:"rerank_model,omitempty"`
+	// PruneUnusedWeights deletes, before the loads, the stored weights of
+	// every model outside this request, so a volume too small for two
+	// large models can swap one for the other. One-shot: it is not part
+	// of the persisted load. Only with a generate (declarative) load.
+	PruneUnusedWeights bool `json:"prune_unused_weights,omitempty"`
 }
 
 // modelsLoad handles POST /v1/models/load - reconciles the fleet towards
@@ -1190,6 +1195,11 @@ func (h *Handler) modelsLoad(w http.ResponseWriter, r *http.Request) {
 	}
 	if p.Model == "" {
 		writeError(w, http.StatusBadRequest, "model field is required")
+		return
+	}
+
+	if p.PruneUnusedWeights && task != models.TaskGenerate {
+		writeError(w, http.StatusBadRequest, "prune_unused_weights needs the full model set: a generate load")
 		return
 	}
 
@@ -1220,7 +1230,11 @@ func (h *Handler) modelsLoad(w http.ResponseWriter, r *http.Request) {
 		if p.RerankModel != "" {
 			reqs[models.TaskRerank] = models.LoadRequest{Task: models.TaskRerank, Model: p.RerankModel}
 		}
-		if err := h.fleet.Apply(reqs, true); err != nil {
+		apply := func() error { return h.fleet.Apply(reqs, true) }
+		if p.PruneUnusedWeights {
+			apply = func() error { return h.fleet.ApplyAndPrune(reqs) }
+		}
+		if err := apply(); err != nil {
 			writeError(w, http.StatusConflict, err.Error())
 			return
 		}

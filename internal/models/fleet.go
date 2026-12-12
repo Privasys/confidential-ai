@@ -114,6 +114,18 @@ func (f *Fleet) ListAvailable() ([]string, error) {
 // main model claims its memory slice first. A later Apply supersedes an
 // in-flight sequence at the next step boundary.
 func (f *Fleet) Apply(reqs map[Task]LoadRequest, declarative bool) error {
+	return f.apply(reqs, declarative, false)
+}
+
+// ApplyAndPrune is a declarative Apply that, once the unloads have run and
+// before any load starts, deletes from the hub cache the weights of every
+// model outside the requested set (PruneHubCache). It is how an owner
+// swaps one large model for another on a volume too small for both.
+func (f *Fleet) ApplyAndPrune(reqs map[Task]LoadRequest) error {
+	return f.apply(reqs, true, true)
+}
+
+func (f *Fleet) apply(reqs map[Task]LoadRequest, declarative, prune bool) error {
 	// Validate before mutating anything.
 	for task, req := range reqs {
 		norm, err := NormalizeTask(task)
@@ -159,14 +171,14 @@ func (f *Fleet) Apply(reqs map[Task]LoadRequest, declarative bool) error {
 		if prev != nil {
 			<-prev
 		}
-		f.runSequence(seq, reqs, unloads)
+		f.runSequence(seq, reqs, unloads, prune)
 	}()
 	return nil
 }
 
 // runSequence executes one Apply's unloads + ordered loads. It aborts at
 // a step boundary when a newer Apply has bumped seq.
-func (f *Fleet) runSequence(seq int, reqs map[Task]LoadRequest, unloads []Task) {
+func (f *Fleet) runSequence(seq int, reqs map[Task]LoadRequest, unloads []Task, prune bool) {
 	superseded := func() bool {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -179,6 +191,28 @@ func (f *Fleet) runSequence(seq int, reqs map[Task]LoadRequest, unloads []Task) 
 			return
 		}
 		_ = f.instances[task].Unload()
+	}
+
+	if prune {
+		if superseded() {
+			return
+		}
+		// Keep the weights of every requested model, under the loader id
+		// the Manager downloads it by (Source, else Model).
+		var keep []string
+		for _, req := range reqs {
+			keep = append(keep, req.Model)
+			if req.Source != "" {
+				keep = append(keep, req.Source)
+			}
+		}
+		removed, err := PruneHubCache(keep)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "{\"level\":\"error\",\"msg\":\"pruning unused model weights failed\",\"error\":%q}\n", err.Error())
+		}
+		for _, r := range removed {
+			fmt.Fprintf(os.Stderr, "{\"level\":\"info\",\"msg\":\"removed unused model weights\",\"repo\":%q}\n", r)
+		}
 	}
 
 	for _, task := range taskOrder {

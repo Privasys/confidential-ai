@@ -4,7 +4,7 @@
 import sys
 
 for path, marker in zip(
-    sys.argv[1:3], ("# The tables key the split count", "# Both kernels write picks")
+    sys.argv[1:3], ("# The tables key the split count", "# The kernels' atomics decide")
 ):
     s = open(path).read()
     old = "    if envs.VLLM_BATCH_INVARIANT:\n        " + marker

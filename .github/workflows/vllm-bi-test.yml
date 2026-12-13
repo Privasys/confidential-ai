@@ -84,7 +84,7 @@ jobs:
           sbom: false
 
   # The Qwen4 kernel-test variant (Dockerfile.qwen4): the production CAI image
-  # plus the tests/ tree of Privasys/vllm qwen4-batch-invariance at its head.
+  # plus the tests/ tree of Privasys/vllm qwen4-bi-ties at its head (the PR candidate).
   qwen4-image:
     runs-on: ubuntu-24.04
     steps:
@@ -104,11 +104,11 @@ jobs:
       # silently changing what runs on the test machine.
       - name: Check the branch head
         env:
-          Q4_HEAD: da19891485b87f179cf6042ec7fdd6798d7f92dd
+          Q4_HEAD: 41671d8dba5aa32e256159cd8f70c1dbfa935116
         run: |
-          head=$(git ls-remote https://github.com/Privasys/vllm.git refs/heads/qwen4-batch-invariance | cut -f1)
+          head=$(git ls-remote https://github.com/Privasys/vllm.git refs/heads/qwen4-bi-ties | cut -f1)
           if [ "$head" != "$Q4_HEAD" ]; then
-            echo "qwen4-batch-invariance is at '$head', not the reviewed $Q4_HEAD" >&2
+            echo "qwen4-bi-ties is at '$head', not the reviewed $Q4_HEAD" >&2
             exit 1
           fi
       - uses: docker/setup-buildx-action@v4
@@ -119,6 +119,8 @@ jobs:
           push: true
           tags: ghcr.io/privasys/vllm-bi-test:qwen4
           build-args: |
-            Q4_HEAD=da19891485b87f179cf6042ec7fdd6798d7f92dd
+            Q4_HEAD=41671d8dba5aa32e256159cd8f70c1dbfa935116
+            STEPS=env qsa-bi qsa-bi-nofix ple-bi
+            QWEN4_TEST_GPU_GIB=3
           provenance: false
           sbom: false

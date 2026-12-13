@@ -13,7 +13,7 @@ RUN pip3 install --no-cache-dir --break-system-packages --require-hashes --no-de
       -r /tmp/requirements-qwen4.txt && \
     python3 -c "import pytest, pytest_asyncio, pytest_timeout, tblib, cloudpickle, httpx, requests; print('test tools OK')"
 
-# Privasys/vllm qwen4-batch-invariance, the reviewed commit (pinned in the
+# Privasys/vllm qwen4-bi-ties, the reviewed commit (pinned in the
 # workflow): its tests/ tree, and its five runtime files copied over the
 # installed package, so the run tests exactly the PR's code. Those files are
 # unchanged upstream between 962c5de108 (the wheel) and the PR's base.
@@ -28,10 +28,15 @@ RUN test -n "${Q4_HEAD}" && \
     rm -rf /opt/vllm-src/vllm && \
     echo "${Q4_HEAD}" > /opt/vllm-src/TESTS_COMMIT && \
     test -f /opt/vllm-src/tests/models/qwen4_exp/test_qsa_batch_invariance.py && \
-    grep -q "Both kernels write picks through atomics" "${SITE}/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py" && \
+    grep -q "The kernels' atomics decide pick order" "${SITE}/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py" && \
     python3 -c "import vllm.models.qwen4_exp.nvidia.model, vllm.models.qwen4_exp.nvidia.qsa as q; assert q.Qwen4ExpQSABackend.supports_batch_invariance()"
 
 COPY --chmod=755 serve.py run-qwen4.sh memcap.py nofix.py prefetch.py /opt/bi-test/
 LABEL org.opencontainers.image.source="https://github.com/Privasys/vllm"
 LABEL ai.privasys.devices="/dev/nvidia0,/dev/nvidiactl,/dev/nvidia-uvm,/dev/nvidia-uvm-tools"
+# The CLI sets no container env, so the workflow picks the steps and the
+# GPU cap: the defaults are the full run with Confidential AI stopped.
+ARG STEPS="env prefetch waitgpu qsa-bi qsa-bi-nofix ple-bi qsa-ref bi-suite"
+ARG QWEN4_TEST_GPU_GIB=200
+ENV STEPS="${STEPS}" QWEN4_TEST_GPU_GIB="${QWEN4_TEST_GPU_GIB}"
 ENTRYPOINT ["/opt/bi-test/run-qwen4.sh"]

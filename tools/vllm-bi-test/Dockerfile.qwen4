@@ -31,7 +31,7 @@ RUN test -n "${Q4_HEAD}" && \
     grep -q "Both kernels write picks through atomics" "${SITE}/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py" && \
     python3 -c "import vllm.models.qwen4_exp.nvidia.model, vllm.models.qwen4_exp.nvidia.qsa as q; assert q.Qwen4ExpQSABackend.supports_batch_invariance()"
 
-COPY --chmod=755 serve.py run-qwen4.sh memcap.py nofix.py /opt/bi-test/
+COPY --chmod=755 serve.py run-qwen4.sh memcap.py nofix.py prefetch.py /opt/bi-test/
 LABEL org.opencontainers.image.source="https://github.com/Privasys/vllm"
 LABEL ai.privasys.devices="/dev/nvidia0,/dev/nvidiactl,/dev/nvidia-uvm,/dev/nvidia-uvm-tools"
 ENTRYPOINT ["/opt/bi-test/run-qwen4.sh"]

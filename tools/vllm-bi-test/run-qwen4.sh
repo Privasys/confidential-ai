@@ -49,9 +49,11 @@ envinfo() {
   echo "tests from $(cat /opt/vllm-src/TESTS_COMMIT)"
 }
 
-# The weights first, without the GPU, so this can run beside Confidential AI.
+# The weights first, without the GPU, so this can run beside Confidential AI:
+# the revision production serves, weights and configs only (prefetch.py).
+M4_REV=96ea0a8503cae69ab63ba4710bce595e50d2998e
 prefetch() {
-  python3 -c "from huggingface_hub import snapshot_download as d; print('snapshot', d('$M4'))"
+  python3 /opt/bi-test/prefetch.py "$M4" "$M4_REV" "$LOGS/m4-path"
 }
 
 # Nothing on the GPU until it is free: Confidential AI must be stopped by then.
@@ -86,6 +88,6 @@ run qsa-bi pytest -v -p no:cacheprovider models/qwen4_exp/test_qsa_batch_invaria
 run qsa-bi-nofix qsa_nofix
 run ple-bi pytest -v -p no:cacheprovider models/qwen4_exp/test_ple.py -k batch_invariant
 run qsa-ref pytest -v -p no:cacheprovider --timeout 1800 models/qwen4_exp/test_qsa_reference.py
-run bi-suite env VLLM_TEST_MODEL=$M4 VLLM_GPU_MEMORY_UTILIZATION=0.85 pytest -v -s -p no:cacheprovider --timeout 3600 v1/determinism/test_batch_invariance.py
+run bi-suite env VLLM_TEST_MODEL="$(cat $LOGS/m4-path)" HF_HUB_OFFLINE=1 VLLM_GPU_MEMORY_UTILIZATION=0.85 pytest -v -s -p no:cacheprovider --timeout 3600 v1/determinism/test_batch_invariance.py
 status all done
 wait

@@ -84,7 +84,7 @@ jobs:
           sbom: false
 
   # The Qwen4 kernel-test variant (Dockerfile.qwen4): the production CAI image
-  # plus the tests/ tree of Privasys/vllm qwen4-gdn-fi-test at its head (vllm#74025 + vllm#74065).
+  # plus the tests/ tree of Privasys/vllm qwen4-bi-ties at its head (the vllm#74025 candidate).
   qwen4-image:
     runs-on: ubuntu-24.04
     steps:
@@ -104,11 +104,11 @@ jobs:
       # silently changing what runs on the test machine.
       - name: Check the branch head
         env:
-          Q4_HEAD: 5d68599cda2bbac5e7228057b33a863c7e3c9a7b
+          Q4_HEAD: cba70331160a0de09df6fa19366d995e6957ca7e
         run: |
-          head=$(git ls-remote https://github.com/Privasys/vllm.git refs/heads/qwen4-gdn-fi-test | cut -f1)
+          head=$(git ls-remote https://github.com/Privasys/vllm.git refs/heads/qwen4-bi-ties | cut -f1)
           if [ "$head" != "$Q4_HEAD" ]; then
-            echo "qwen4-gdn-fi-test is at '$head', not the reviewed $Q4_HEAD" >&2
+            echo "qwen4-bi-ties is at '$head', not the reviewed $Q4_HEAD" >&2
             exit 1
           fi
       - uses: docker/setup-buildx-action@v4
@@ -119,9 +119,9 @@ jobs:
           push: true
           tags: ghcr.io/privasys/vllm-bi-test:qwen4
           build-args: |
-            Q4_HEAD=5d68599cda2bbac5e7228057b33a863c7e3c9a7b
-            STEPS=env prefetch waitgpu qsa-bi ple-bi bi-suite bench-bi-triton bench-bi-flashinfer bench-nobi
-            QWEN4_TEST_GPU_GIB=200
+            Q4_HEAD=cba70331160a0de09df6fa19366d995e6957ca7e
+            STEPS=env qsa-bi qsa-bi-nofix ple-bi
+            QWEN4_TEST_GPU_GIB=3
             CAI_IMAGE=ghcr.io/privasys/confidential-ai@sha256:0225c446f2e228b9f6fc9f149c2b47b77aa5fa34f5928cb09247a07ab33562cb
           provenance: false
           sbom: false

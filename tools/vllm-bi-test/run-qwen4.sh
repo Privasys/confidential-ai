@@ -9,14 +9,18 @@ mkdir -p "$HOME"
 # image, so `import vllm` resolves to the patched installed package.
 export PYTHONPATH=/opt/vllm-src
 export PYTHONSAFEPATH=1
-# memcap.py (a pytest plugin in /opt/bi-test) caps each test process at 3 GiB
-# of CUDA memory, well inside what CAI leaves free on the H100.
+# memcap.py (a pytest plugin in /opt/bi-test) caps each test process's CUDA
+# memory. The GPU steps start only once the GPU is free (waitgpu), so the
+# default cap is the whole card; set QWEN4_TEST_GPU_GIB to run beside an app.
 export PYTHONPATH=$PYTHONPATH:/opt/bi-test
 export PYTEST_ADDOPTS="-p memcap"
+export QWEN4_TEST_GPU_GIB=${QWEN4_TEST_GPU_GIB:-200}
+export HF_HOME=/opt/home/.cache/huggingface
+M4=Qwen/Qwen4-35B-A3B-FP8
 LOGS=/data/logs
 mkdir -p "$LOGS"
 python3 /opt/bi-test/serve.py "$LOGS" "${PORT:-8080}" &
-STEPS=${STEPS:-"env qsa-bi qsa-bi-nofix ple-bi qsa-ref"}
+STEPS=${STEPS:-"env prefetch waitgpu qsa-bi qsa-bi-nofix ple-bi qsa-ref bi-suite"}
 SITE=/usr/local/lib/python3.12/dist-packages
 cd /opt/vllm-src/tests
 
@@ -45,24 +49,30 @@ envinfo() {
   echo "tests from $(cat /opt/vllm-src/TESTS_COMMIT)"
 }
 
+# The weights first, without the GPU, so this can run beside Confidential AI.
+prefetch() {
+  python3 -c "from huggingface_hub import snapshot_download as d; print('snapshot', d('$M4'))"
+}
+
+# Nothing on the GPU until it is free: Confidential AI must be stopped by then.
+waitgpu() {
+  for _ in $(seq 1 360); do
+    used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
+    echo "$(date -u +%H:%M:%S) GPU memory used: ${used} MiB"
+    [ "${used:-99999}" -lt 4000 ] && return 0
+    sleep 30
+  done
+  return 1
+}
+
 # The QSA test with the fix taken out of the installed package: it must FAIL,
 # or the test does not see what it is for. The fix is restored afterwards.
 qsa_nofix() {
   local a=$SITE/vllm/models/qwen4_exp/nvidia/ops/qsa.py
   local i=$SITE/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
   cp $a /tmp/qsa.py; cp $i /tmp/qsa_indexer.py
-  python3 - "$a" "$i" <<'PY'
-import sys
-a, i = sys.argv[1:3]
-s = open(a).read()
-old = "    if envs.VLLM_BATCH_INVARIANT:\n        # One split at a tile width fixed per mode"
-assert old in s; open(a, "w").write(s.replace(old, "    if False:\n        # One split at a tile width fixed per mode", 1))
-s = open(i).read()
-old = "    if envs.VLLM_BATCH_INVARIANT:\n        _batch_invariant_topk("
-assert old in s; open(i, "w").write(s.replace(old, "    if False:\n        _batch_invariant_topk(", 1))
-print("fix removed from", a, "and", i)
-PY
-  pytest -v -p no:cacheprovider models/qwen4_exp/test_qsa_batch_invariance.py -k "row_is_batch_invariant or selection_is_batch_invariant"
+  python3 /opt/bi-test/nofix.py "$a" "$i" || return 9
+  pytest -v -p no:cacheprovider models/qwen4_exp/test_qsa_batch_invariance.py
   local code=$?
   cp /tmp/qsa.py $a; cp /tmp/qsa_indexer.py $i
   # Inverted on purpose: a pass here means the test proves nothing.
@@ -70,9 +80,12 @@ PY
 }
 
 run env envinfo
+run prefetch prefetch
+run waitgpu waitgpu
 run qsa-bi pytest -v -p no:cacheprovider models/qwen4_exp/test_qsa_batch_invariance.py
 run qsa-bi-nofix qsa_nofix
 run ple-bi pytest -v -p no:cacheprovider models/qwen4_exp/test_ple.py -k batch_invariant
 run qsa-ref pytest -v -p no:cacheprovider --timeout 1800 models/qwen4_exp/test_qsa_reference.py
+run bi-suite env VLLM_TEST_MODEL=$M4 VLLM_GPU_MEMORY_UTILIZATION=0.85 pytest -v -s -p no:cacheprovider --timeout 3600 v1/determinism/test_batch_invariance.py
 status all done
 wait

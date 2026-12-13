@@ -13,17 +13,25 @@ RUN pip3 install --no-cache-dir --break-system-packages --require-hashes --no-de
       -r /tmp/requirements-qwen4.txt && \
     python3 -c "import pytest, pytest_asyncio, pytest_timeout, tblib, cloudpickle, httpx, requests; print('test tools OK')"
 
-# Privasys/vllm qwen4-batch-invariance, the reviewed commit (pinned in the workflow).
+# Privasys/vllm qwen4-batch-invariance, the reviewed commit (pinned in the
+# workflow): its tests/ tree, and its five runtime files copied over the
+# installed package, so the run tests exactly the PR's code. Those files are
+# unchanged upstream between 962c5de108 (the wheel) and the PR's base.
 ARG Q4_HEAD
+ARG SITE=/usr/local/lib/python3.12/dist-packages
 RUN test -n "${Q4_HEAD}" && \
     mkdir -p /opt/vllm-src && \
+    F="vllm/models/qwen4_exp/common/qsa_indexer.py vllm/models/qwen4_exp/nvidia/ops/qsa.py vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py vllm/models/qwen4_exp/nvidia/qsa.py vllm/v1/attention/backends/short_conv_attn.py" && \
     curl -fsSL "https://codeload.github.com/Privasys/vllm/tar.gz/${Q4_HEAD}" | \
-      tar -xz -C /opt/vllm-src --strip-components=1 "vllm-${Q4_HEAD}/tests" && \
+      tar -xz -C /opt/vllm-src --strip-components=1 "vllm-${Q4_HEAD}/tests" $(for f in $F; do echo "vllm-${Q4_HEAD}/$f"; done) && \
+    for f in $F; do cp "/opt/vllm-src/$f" "${SITE}/$f"; done && \
+    rm -rf /opt/vllm-src/vllm && \
     echo "${Q4_HEAD}" > /opt/vllm-src/TESTS_COMMIT && \
     test -f /opt/vllm-src/tests/models/qwen4_exp/test_qsa_batch_invariance.py && \
-    python3 -c "import vllm.models.qwen4_exp.nvidia.ops.qsa_indexer as m; assert hasattr(m, '_batch_invariant_topk')"
+    grep -q "Both kernels write picks through atomics" "${SITE}/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py" && \
+    python3 -c "import vllm.models.qwen4_exp.nvidia.model, vllm.models.qwen4_exp.nvidia.qsa as q; assert q.Qwen4ExpQSABackend.supports_batch_invariance()"
 
-COPY --chmod=755 serve.py run-qwen4.sh memcap.py /opt/bi-test/
+COPY --chmod=755 serve.py run-qwen4.sh memcap.py nofix.py /opt/bi-test/
 LABEL org.opencontainers.image.source="https://github.com/Privasys/vllm"
 LABEL ai.privasys.devices="/dev/nvidia0,/dev/nvidiactl,/dev/nvidia-uvm,/dev/nvidia-uvm-tools"
 ENTRYPOINT ["/opt/bi-test/run-qwen4.sh"]

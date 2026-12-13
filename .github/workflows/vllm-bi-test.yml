@@ -104,7 +104,7 @@ jobs:
       # silently changing what runs on the test machine.
       - name: Check the branch head
         env:
-          Q4_HEAD: 156b4fac903a709526d5d95e4bf78231d6b44691
+          Q4_HEAD: da19891485b87f179cf6042ec7fdd6798d7f92dd
         run: |
           head=$(git ls-remote https://github.com/Privasys/vllm.git refs/heads/qwen4-batch-invariance | cut -f1)
           if [ "$head" != "$Q4_HEAD" ]; then
@@ -119,6 +119,6 @@ jobs:
           push: true
           tags: ghcr.io/privasys/vllm-bi-test:qwen4
           build-args: |
-            Q4_HEAD=156b4fac903a709526d5d95e4bf78231d6b44691
+            Q4_HEAD=da19891485b87f179cf6042ec7fdd6798d7f92dd
           provenance: false
           sbom: false

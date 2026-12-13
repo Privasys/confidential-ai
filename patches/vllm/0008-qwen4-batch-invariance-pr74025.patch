@@ -1,0 +1,168 @@
+Batch invariance for Qwen4 (PLE short conv, QSA attention and indexer):
+vllm-project/vllm#74025 at 3d30cf82d2, runtime files only. The five files
+are identical at 962c5de108 (the wheel's commit) and the PR's base.
+Replaces the earlier 0006 (PLE) and 0008 (QSA).
+
+Under VLLM_BATCH_INVARIANT=1:
+- the PLE short conv backend declares batch invariance (per token, a
+  fixed-order window sum);
+- the split-K sparse attention runs one split at a tile width fixed per
+  mode; the Blackwell fp8 decode kernel and FlashInfer sparse prefill are
+  off;
+- the indexer always runs persistent top-k, keeps its count and threshold,
+  gives ties at the cutoff to the lowest block IDs, and returns each row's
+  picks ascending, -1 last. The tie rule was reported in review on a GB10
+  and follows #67044.
+The QSA indexer declares batch invariance on CUDA only; HiSparse does not.
+
+diff --git a/vllm/models/qwen4_exp/common/qsa_indexer.py b/vllm/models/qwen4_exp/common/qsa_indexer.py
+index 4154cd2ffc..e6272b64d0 100644
+--- a/vllm/models/qwen4_exp/common/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/common/qsa_indexer.py
+@@ -815,6 +815,11 @@ class QSAIndexerBackend(AttentionBackend):
+     def get_name() -> str:
+         return "QWEN4_EXP_QSA_INDEXER"
+ 
++    @classmethod
++    def supports_batch_invariance(cls) -> bool:
++        # The ROCm and XPU top-k paths are not batch invariant yet.
++        return current_platform.is_cuda()
++
+     @staticmethod
+     def get_impl_cls():
+         raise NotImplementedError(
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa.py b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
+index 725527ac0b..1e95933030 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
+@@ -6,6 +6,7 @@ from functools import lru_cache
+ 
+ import torch
+ 
++import vllm.envs as envs
+ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+     TritonWarmupTensor,
+ )
+@@ -669,6 +670,11 @@ def _select_config(
+     sm_90 (Hopper) to _select_sm90_config, and sm_100 (B200/GB200) to
+     _select_sm100_config.
+     """
++    if envs.VLLM_BATCH_INVARIANT:
++        # The tables key the split count on num_rows; one split keeps a
++        # row's accumulation order independent of the batch.
++        BLOCK_N, num_warps = (32, 1) if use_prefill_config else (64, 2)
++        return BLOCK_N, num_warps, triton.cdiv(num_columns, BLOCK_N), 1
+     base_programs = num_rows * num_kv_heads
+     if _is_sm120():
+         BLOCK_N, target_splits, num_warps = _select_sm120_config(
+@@ -814,8 +820,11 @@ def qsa_sparse_paged_attention(
+     if not q.shape[0]:
+         return out
+ 
+-    if valid_counts is None and qsa_fp8.use_fp8_decode_kernel(
+-        q.shape[0] * k_cache.shape[2], k_cache.dtype
++    # The fp8 decode kernel sizes its split-K from the batch.
++    if (
++        valid_counts is None
++        and not envs.VLLM_BATCH_INVARIANT
++        and qsa_fp8.use_fp8_decode_kernel(q.shape[0] * k_cache.shape[2], k_cache.dtype)
+     ):
+         assert positions is not None
+         return qsa_fp8.qsa_sparse_paged_decode(
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+index 4ce1cedf8c..8a3b2b8579 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+@@ -581,6 +581,32 @@ def _topk(
+ ) -> None:
+     # gvr_2 where it can run, else the cooperative/persistent chain.
+     block_topk = token_topk // compress_ratio
++    if envs.VLLM_BATCH_INVARIANT:
++        # The kernels' atomics decide pick order and which tie at the cutoff
++        # wins; attention sums blocks in pick order. Keep persistent_topk's
++        # count and threshold, take the lowest-ID ties, ascending, -1 last.
++        torch.ops._C.persistent_topk(
++            logits,
++            visible_blocks,
++            block_indices,
++            topk_workspace,
++            block_topk,
++            logits.shape[1],
++        )
++        width = logits.shape[1]
++        picked = block_indices >= 0
++        cut = logits.gather(1, block_indices.long().clamp(min=0))
++        cut = cut.masked_fill(~picked, float("inf")).amin(1, keepdim=True)
++        cols = torch.arange(width, device=logits.device, dtype=torch.int32)
++        live = cols < visible_blocks[:, None]
++        above, tied = live & (logits > cut), live & (logits == cut)
++        need = picked.sum(1, keepdim=True) - above.sum(1, keepdim=True)
++        keep = above | (tied & (tied.cumsum(1, dtype=torch.int32) <= need))
++        n = min(block_topk, width)
++        ids = torch.where(keep, cols, width).topk(n, 1, largest=False)[0]
++        block_indices[:, :n] = ids.masked_fill(ids == width, -1)
++        block_indices[:, n:] = -1
++        return
+     if use_gvr2_topk(topk_backend, block_topk, logits.shape[1]):
+         _gvr2_topk(logits, visible_blocks, block_topk, block_indices, prefill)
+         return
+diff --git a/vllm/models/qwen4_exp/nvidia/qsa.py b/vllm/models/qwen4_exp/nvidia/qsa.py
+index b5e484ca83..483b08baa4 100644
+--- a/vllm/models/qwen4_exp/nvidia/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa.py
+@@ -212,7 +212,10 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
+             vllm_config.parallel_config
+         )
+         self.is_nvfp4 = kv_cache_spec.kv_quant_mode.is_nvfp4
+-        self.use_flashinfer = not self.is_nvfp4 and is_flashinfer_qsa_supported(
++        # FlashInfer's sparse prefill plans its split from the batch.
++        self.use_flashinfer = not (
++            self.is_nvfp4 or envs.VLLM_BATCH_INVARIANT
++        ) and is_flashinfer_qsa_supported(
+             kv_cache_spec.dtype,
+             self.block_size,
+             block_topk,
+@@ -409,12 +412,20 @@ class Qwen4ExpQSABackend(AttentionBackend):
+     def supports_kv_connector(cls) -> bool:
+         return False
+ 
++    @classmethod
++    def supports_batch_invariance(cls) -> bool:
++        return True
++
+ 
+ class Qwen4ExpQSAHiSparseBackend(Qwen4ExpQSABackend):
+     @staticmethod
+     def get_builder_cls() -> type[Qwen4ExpQSAHiSparseMetadataBuilder]:
+         return Qwen4ExpQSAHiSparseMetadataBuilder
+ 
++    @classmethod
++    def supports_batch_invariance(cls) -> bool:
++        return False  # run_hisparse_qsa_attention is not covered
++
+ 
+ class Qwen4ExpQSAImpl(
+     AttentionImplBase[Qwen4ExpQSANvidiaMetadata | Qwen4ExpQSAHiSparseMetadata]
+@@ -908,6 +919,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+         self.flashinfer_qsa_supported = (
+             index_group is None
+             and not self.impl.is_nvfp4
++            and not envs.VLLM_BATCH_INVARIANT
+             and is_flashinfer_qsa_supported(
+                 self.kv_cache_torch_dtype,
+                 self.indexer.compress_ratio,
+diff --git a/vllm/v1/attention/backends/short_conv_attn.py b/vllm/v1/attention/backends/short_conv_attn.py
+index 41bd7c3386..9414c74caa 100644
+--- a/vllm/v1/attention/backends/short_conv_attn.py
++++ b/vllm/v1/attention/backends/short_conv_attn.py
+@@ -152,8 +152,8 @@ class PleShortConvAttentionBackend(ShortConvAttentionBackend):
+ 
+     @classmethod
+     def supports_batch_invariance(cls) -> bool:
+-        # The dilated PLE conv path has not been validated.
+-        return False
++        # Per token: a fixed-order window sum, no cross-token reduction.
++        return True
+ 
+ 
+ class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):

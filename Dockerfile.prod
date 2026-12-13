@@ -41,7 +41,7 @@ FROM nvidia/cuda:13.0.3-devel-ubuntu24.04
 # upstream GDN batch-invariance PR (#69488) is based on, from vLLM's
 # per-commit wheel. What we move FOR: Qwen4 (#71659, Qwen4MoeForConditional
 # Generation, merged 2026-12-04, in no release yet) with batch invariance,
-# which needs our runtime PRs on top (patches 0001, 0005, 0006, 0008).
+# which needs our runtime PRs on top (patches 0001, 0005, 0008, 0009).
 # Same CUDA 13.0 default wheel and torch 2.14.0 as v0.34.0; FlashInfer moves
 # to 0.7.6.post1 (requirements/cuda.txt at that commit). Python 3.12 is
 # still supported (requires-python >=3.11,<3.15).
@@ -222,13 +222,14 @@ RUN set -eu && \
 #         pinned to num_warps=4 under VLLM_BATCH_INVARIANT).
 #   0003: unchanged in substance (upstream still drops `seed`).
 #   0005: vllm#69432 (cpu-kv-offload-cc) taken onto 962c5de108.
-#   0006: Privasys/vllm ple-batch-invariance: Qwen4's PLE short conv claims
-#         batch invariance (it is per-token as written). Not enough alone:
-#         the engine then refused at the QSA indexer.
-#   0008: Privasys/vllm ple-batch-invariance (156b4fac90): Qwen4's QSA
-#         attention runs one fixed split per row and the indexer one top-k
-#         kernel with each row's picks sorted, so both backends claim batch
-#         invariance and a Qwen4 engine starts under VLLM_BATCH_INVARIANT=1.
+#   0008: vllm#74025 (qwen4-batch-invariance, 3d30cf82d2, 2026-12-13),
+#         replacing the earlier 0006 (PLE) and 0008 (QSA): the PLE short conv
+#         and both QSA backends claim batch invariance; QSA attention runs one
+#         fixed split per row, and the indexer one top-k kernel whose ties at
+#         the cutoff go to the lowest block IDs, picks ascending.
+#   0009: vllm#74065 (c729f9eed9): under batch invariance the GDN prefill
+#         stays on FlashInfer on the H100 (SM90), without its
+#         context-parallel route, instead of moving to Triton/FLA.
 #   0007: vllm/tokenizers/hf.py imports the vendored Qwen4 tokenizer package
 #         (below), so the qwen4 tokenizer mode works without
 #         --trust-remote-code.
@@ -257,19 +258,20 @@ RUN cd /usr/local/lib/python3.12/dist-packages && \
     for p in /opt/vllm-patches/0001-gdn-batch-invariance-pr69488.patch \
              /opt/vllm-patches/0003-anthropic-messages-seed.patch \
              /opt/vllm-patches/0005-simple-cpu-offload-unpinned-under-cc.patch \
-             /opt/vllm-patches/0006-ple-short-conv-batch-invariance.patch \
              /opt/vllm-patches/0007-vendored-qwen4-tokenizer.patch \
-             /opt/vllm-patches/0008-qsa-batch-invariance.patch; do \
+             /opt/vllm-patches/0008-qwen4-batch-invariance-pr74025.patch \
+             /opt/vllm-patches/0009-gdn-flashinfer-prefill-pr74065.patch; do \
       patch -p1 --forward --no-backup-if-mismatch < "$p" || exit 1; \
     done && \
     python3 -c "import ast,pathlib; [ast.parse(pathlib.Path(f).read_text()) for f in ('vllm/entrypoints/anthropic/protocol.py','vllm/entrypoints/anthropic/serving.py','vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py','vllm/model_executor/layers/mamba/abstract.py','vllm/v1/attention/backends/gdn_attn.py','vllm/v1/core/sched/scheduler.py','vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py','vllm/v1/simple_kv_offload/worker.py','vllm/v1/attention/backends/short_conv_attn.py','vllm/tokenizers/hf.py','vllm/models/qwen4_exp/common/qsa_indexer.py','vllm/models/qwen4_exp/nvidia/ops/qsa.py','vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py','vllm/models/qwen4_exp/nvidia/qsa.py')]; print('vllm patches applied')" && \
-    grep -q 'def _batch_invariant_topk' vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py && \
+    grep -q "The kernels' atomics decide pick order" vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py && \
+    grep -q "batch invariance skips it" vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py && \
     grep -q 'return backend, "triton"' vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py && \
     grep -q "seed=anthropic_request.seed" vllm/entrypoints/anthropic/serving.py && \
     grep -q "_validate_prefill_chunk_alignment" vllm/v1/core/sched/scheduler.py && \
     grep -q "_prune_configs" vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py && \
     grep -q "CPU offload buffers" vllm/v1/simple_kv_offload/worker.py && \
-    grep -q "decode path reads from the state exactly" vllm/v1/attention/backends/short_conv_attn.py && \
+    grep -q "Per token: a fixed-order window sum" vllm/v1/attention/backends/short_conv_attn.py && \
     grep -q "^import privasys_qwen4_tokenizer" vllm/tokenizers/hf.py
 
 # Every engine this image starts runs batch-invariant: a request's tokens no

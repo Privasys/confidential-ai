@@ -1,5 +1,5 @@
-# Qwen4 kernel-test harness: the production CAI image (vLLM 962c5de108 with
-# patches 0001-0008 applied, so exactly the kernels Imperial serves), plus
+# Qwen4 kernel-test harness: a CAI image (vLLM 962c5de108 with its patch set
+# applied, so exactly the kernels it serves), plus
 # pytest and the tests/ tree of the Privasys/vllm branch that carries the
 # Qwen4 batch-invariance tests, pinned to one commit. The tests need a few GB
 # of GPU memory, so this runs beside Confidential AI. Not a product image.
@@ -31,7 +31,7 @@ RUN test -n "${Q4_HEAD}" && \
     grep -q "The kernels' atomics decide pick order" "${SITE}/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py" && \
     python3 -c "import vllm.models.qwen4_exp.nvidia.model, vllm.models.qwen4_exp.nvidia.qsa as q; assert q.Qwen4ExpQSABackend.supports_batch_invariance()"
 
-COPY --chmod=755 serve.py run-qwen4.sh memcap.py nofix.py prefetch.py /opt/bi-test/
+COPY --chmod=755 serve.py run-qwen4.sh memcap.py nofix.py prefetch.py bench-qwen4.sh /opt/bi-test/
 LABEL org.opencontainers.image.source="https://github.com/Privasys/vllm"
 LABEL ai.privasys.devices="/dev/nvidia0,/dev/nvidiactl,/dev/nvidia-uvm,/dev/nvidia-uvm-tools"
 # The CLI sets no container env, so the workflow picks the steps and the

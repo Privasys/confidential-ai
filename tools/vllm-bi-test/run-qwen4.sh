@@ -89,5 +89,11 @@ run qsa-bi-nofix qsa_nofix
 run ple-bi pytest -v -p no:cacheprovider models/qwen4_exp/test_ple.py -k batch_invariant
 run qsa-ref pytest -v -p no:cacheprovider --timeout 1800 models/qwen4_exp/test_qsa_reference.py
 run bi-suite env VLLM_TEST_MODEL="$(cat $LOGS/m4-path)" HF_HUB_OFFLINE=1 VLLM_GPU_MEMORY_UTILIZATION=0.85 pytest -v -s -p no:cacheprovider --timeout 3600 v1/determinism/test_batch_invariance.py
+# Throughput on the same image: batch invariance with the GDN prefill on
+# Triton/FLA (before vllm#74065), on FlashInfer (with it), and without batch
+# invariance as the reference.
+run bench-bi-triton bash /opt/bi-test/bench-qwen4.sh bi-triton --gdn-prefill-backend triton
+run bench-bi-flashinfer bash /opt/bi-test/bench-qwen4.sh bi-flashinfer
+run bench-nobi env VLLM_BATCH_INVARIANT=0 bash /opt/bi-test/bench-qwen4.sh nobi
 status all done
 wait

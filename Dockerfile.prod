@@ -163,6 +163,9 @@ ARG FI_JIT=flashinfer_jit_cache-0.7.6.post1+cu130-cp39-abi3-manylinux_2_28_x86_6
 ARG FI_JIT_SHA256=85b8e689e0fb087bd36459b1ed293a7298b584b20620b01dac7b86188f7809fb
 ARG FI_JIT_SM90A=flashinfer_jit_cache_sm90a-0.7.6.post1+cu130-cp39-abi3-manylinux_2_28_x86_64.whl
 ARG FI_JIT_SM90A_SHA256=37e1ab6b0db53e4863c40a8b06f13434aba3bbb645c2b02b93230fc80fe5b4c0
+# vllm[audio] (av, scipy, soundfile, soxr; their wheels bundle the codecs)
+# decodes uploaded audio for the transcribe engine; the check below decodes
+# a WAV at build time.
 COPY requirements/vllm-prod.lock /tmp/vllm-prod.lock
 RUN set -eu && \
     echo "uv==${UV_VERSION} --hash=sha256:${UV_SHA256}" > /tmp/uv-requirements.txt && \
@@ -177,7 +180,8 @@ RUN set -eu && \
     uv pip install --system --no-deps "./${FI_JIT}" "./${FI_JIT_SM90A}" && \
     cd / && rm -rf /tmp/wheels /tmp/uv-requirements.txt /tmp/vllm-prod.lock && \
     python3 -c "from importlib.metadata import version as v; assert v('torch') == '2.14.0+cu130', v('torch'); print('torch', v('torch'), 'vllm', v('vllm'), 'flashinfer', v('flashinfer-python'))" && \
-    python3 -c "import flashinfer_jit_cache as j; p=j.get_jit_cache_providers(); assert any('sm90a' in x.cuda_architectures for x in p), p; print('flashinfer jit-cache providers:', [x.provider_id for x in p])"
+    python3 -c "import flashinfer_jit_cache as j; p=j.get_jit_cache_providers(); assert any('sm90a' in x.cuda_architectures for x in p), p; print('flashinfer jit-cache providers:', [x.provider_id for x in p])" && \
+    python3 -c "import av, scipy, soundfile, soxr, numpy as np, io; b = io.BytesIO(); soundfile.write(b, np.zeros(1600, dtype='float32'), 16000, format='WAV'); b.seek(0); d, sr = soundfile.read(b); assert sr == 16000 and len(d) == 1600; print('audio decoding OK: soundfile', soundfile.__version__, 'av', av.__version__)"
 
 # Batch invariance for the GDN (Qwen3.5/3.6) path. vLLM's VLLM_BATCH_INVARIANT
 # covers dense attention and the FP8 GEMMs but not GDN linear attention; the

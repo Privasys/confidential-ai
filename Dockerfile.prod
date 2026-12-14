@@ -222,11 +222,13 @@ RUN set -eu && \
 #         pinned to num_warps=4 under VLLM_BATCH_INVARIANT).
 #   0003: unchanged in substance (upstream still drops `seed`).
 #   0005: vllm#69432 (cpu-kv-offload-cc) taken onto 962c5de108.
-#   0008: vllm#74025 (qwen4-batch-invariance, 3d30cf82d2, 2026-12-13),
+#   0008: vllm#74025 (qwen4-batch-invariance, 5918564e4b, 2026-12-14),
 #         replacing the earlier 0006 (PLE) and 0008 (QSA): the PLE short conv
 #         and both QSA backends claim batch invariance; QSA attention runs one
-#         fixed split per row, and the indexer one top-k kernel whose ties at
-#         the cutoff go to the lowest block IDs, picks ascending.
+#         split at one tile for every row (a decode batched with a prefill
+#         used to take the prefill tile), the indexer one top-k kernel whose
+#         ties at the cutoff go to the lowest block IDs, picks ascending, and
+#         an nvfp4 QSA KV cache is refused.
 #   0009: vllm#74065 (c729f9eed9): under batch invariance the GDN prefill
 #         stays on FlashInfer on the H100 (SM90), without its
 #         context-parallel route, instead of moving to Triton/FLA.

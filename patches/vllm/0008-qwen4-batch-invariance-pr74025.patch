@@ -1,19 +1,20 @@
 Batch invariance for Qwen4 (PLE short conv, QSA attention and indexer):
-vllm-project/vllm#74025 at 3d30cf82d2, runtime files only. The five files
+vllm-project/vllm#74025 at 5918564e4b, runtime files only. The five files
 are identical at 962c5de108 (the wheel's commit) and the PR's base.
 Replaces the earlier 0006 (PLE) and 0008 (QSA).
 
 Under VLLM_BATCH_INVARIANT=1:
 - the PLE short conv backend declares batch invariance (per token, a
   fixed-order window sum);
-- the split-K sparse attention runs one split at a tile width fixed per
-  mode; the Blackwell fp8 decode kernel and FlashInfer sparse prefill are
+- the split-K sparse attention runs one split at one tile for every row,
+  whatever the batch holds; the Blackwell fp8 decode kernel and FlashInfer sparse prefill are
   off;
 - the indexer always runs persistent top-k, keeps its count and threshold,
   gives ties at the cutoff to the lowest block IDs, and returns each row's
   picks ascending, -1 last. The tie rule was reported in review on a GB10
   and follows #67044.
-The QSA indexer declares batch invariance on CUDA only; HiSparse does not.
+The QSA indexer declares batch invariance on CUDA only; HiSparse does not,
+and an nvfp4 QSA KV cache is refused under batch invariance.
 
 diff --git a/vllm/models/qwen4_exp/common/qsa_indexer.py b/vllm/models/qwen4_exp/common/qsa_indexer.py
 index 4154cd2ffc..e6272b64d0 100644
@@ -32,7 +33,7 @@ index 4154cd2ffc..e6272b64d0 100644
      def get_impl_cls():
          raise NotImplementedError(
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa.py b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
-index 725527ac0b..1e95933030 100644
+index 725527ac0b..a724cf6550 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py
 +++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
 @@ -6,6 +6,7 @@ from functools import lru_cache
@@ -48,10 +49,10 @@ index 725527ac0b..1e95933030 100644
      _select_sm100_config.
      """
 +    if envs.VLLM_BATCH_INVARIANT:
-+        # The tables key the split count on num_rows; one split keeps a
-+        # row's accumulation order independent of the batch.
-+        BLOCK_N, num_warps = (32, 1) if use_prefill_config else (64, 2)
-+        return BLOCK_N, num_warps, triton.cdiv(num_columns, BLOCK_N), 1
++        # The tables key the split count on num_rows and the tile on whether
++        # the batch holds a prefill; one split at one tile keeps a row's
++        # accumulation order independent of the batch.
++        return 64, 2, triton.cdiv(num_columns, 64), 1
      base_programs = num_rows * num_kv_heads
      if _is_sm120():
          BLOCK_N, target_splits, num_warps = _select_sm120_config(
@@ -107,14 +108,16 @@ index 4ce1cedf8c..8a3b2b8579 100644
          _gvr2_topk(logits, visible_blocks, block_topk, block_indices, prefill)
          return
 diff --git a/vllm/models/qwen4_exp/nvidia/qsa.py b/vllm/models/qwen4_exp/nvidia/qsa.py
-index b5e484ca83..483b08baa4 100644
+index b5e484ca83..7db44b309f 100644
 --- a/vllm/models/qwen4_exp/nvidia/qsa.py
 +++ b/vllm/models/qwen4_exp/nvidia/qsa.py
-@@ -212,7 +212,10 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
+@@ -212,7 +212,12 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
              vllm_config.parallel_config
          )
          self.is_nvfp4 = kv_cache_spec.kv_quant_mode.is_nvfp4
 -        self.use_flashinfer = not self.is_nvfp4 and is_flashinfer_qsa_supported(
++        if self.is_nvfp4 and envs.VLLM_BATCH_INVARIANT:
++            raise RuntimeError("VLLM batch_invariant mode does not cover nvfp4 QSA.")
 +        # FlashInfer's sparse prefill plans its split from the batch.
 +        self.use_flashinfer = not (
 +            self.is_nvfp4 or envs.VLLM_BATCH_INVARIANT
@@ -122,7 +125,7 @@ index b5e484ca83..483b08baa4 100644
              kv_cache_spec.dtype,
              self.block_size,
              block_topk,
-@@ -409,12 +412,20 @@ class Qwen4ExpQSABackend(AttentionBackend):
+@@ -409,12 +414,20 @@ class Qwen4ExpQSABackend(AttentionBackend):
      def supports_kv_connector(cls) -> bool:
          return False
  
@@ -143,7 +146,7 @@ index b5e484ca83..483b08baa4 100644
  
  class Qwen4ExpQSAImpl(
      AttentionImplBase[Qwen4ExpQSANvidiaMetadata | Qwen4ExpQSAHiSparseMetadata]
-@@ -908,6 +919,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -908,6 +921,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
          self.flashinfer_qsa_supported = (
              index_group is None
              and not self.impl.is_nvfp4

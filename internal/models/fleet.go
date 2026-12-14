@@ -1,6 +1,7 @@
 package models
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"os"
@@ -53,6 +54,76 @@ type Fleet struct {
 	// configure racing, which let a pooling engine profile its memory
 	// while the chat engine was mid-warmup (KV check read -9.02 GiB).
 	seqDone chan struct{}
+
+	// priceCheck, when set (SetPriceCheck), must clear every model before
+	// it loads. nil keeps the historic behaviour: no check.
+	priceCheck PriceCheck
+}
+
+// PriceCheck asks the control plane whether each canonical model id (the
+// id the model's usage lines carry) has a price. The answer maps each id to
+// nil when it is priced, or to the reason to refuse it. An id missing from
+// the answer is refused.
+type PriceCheck func(ctx context.Context, ids []string) map[string]error
+
+// SetPriceCheck turns fail-closed pricing on (nil turns it off). Set it
+// before RestoreFromDisk so boot restores are checked too.
+func (f *Fleet) SetPriceCheck(pc PriceCheck) {
+	f.mu.Lock()
+	f.priceCheck = pc
+	f.mu.Unlock()
+}
+
+// priceCheckTimeout bounds one price check, retries included: the probe
+// retries transport errors and 5xx for about a minute (billing's retry
+// budget) with up to 10 s per attempt, so this leaves room for the last
+// attempt. A check that has no answer by then refuses its models.
+const priceCheckTimeout = 90 * time.Second
+
+// checkPrices probes, in one call, every requested model that this
+// sequence would actually load, and returns the reason to refuse each one
+// that is not priced. An instance already serving (or loading) the
+// identical request is not reloaded, so it is not probed: a re-delivered
+// configure never takes down a serving model because the control plane
+// was briefly unreachable.
+func (f *Fleet) checkPrices(pc PriceCheck, reqs map[Task]LoadRequest) map[Task]string {
+	tasks := map[string][]Task{}
+	var ids []string
+	for _, task := range taskOrder {
+		req, want := reqs[task]
+		if !want || f.instances[task].Serves(req) {
+			continue
+		}
+		if _, seen := tasks[req.Model]; !seen {
+			ids = append(ids, req.Model)
+		}
+		tasks[req.Model] = append(tasks[req.Model], task)
+		f.mu.Lock()
+		if _, queued := f.queued[task]; queued {
+			f.queued[task] = "Queued: checking the model's price"
+		}
+		f.mu.Unlock()
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), priceCheckTimeout)
+	defer cancel()
+	verdicts := pc(ctx, ids)
+	reasons := map[Task]string{}
+	for _, id := range ids {
+		err, answered := verdicts[id]
+		if !answered {
+			err = fmt.Errorf("price check failed: no answer for %s", id)
+		}
+		if err == nil {
+			continue
+		}
+		for _, task := range tasks[id] {
+			reasons[task] = err.Error()
+		}
+	}
+	return reasons
 }
 
 // taskOrder is the load sequence: main model first (see VRAM plan). A
@@ -299,9 +370,34 @@ func (f *Fleet) runSequence(seq int, reqs map[Task]LoadRequest, unloads []Task, 
 		}
 	}
 
+	// Fail-closed pricing: no model loads before the control plane says it
+	// has a price for it.
+	refused := map[Task]bool{}
+	f.mu.Lock()
+	pc := f.priceCheck
+	f.mu.Unlock()
+	if pc != nil {
+		reasons := f.checkPrices(pc, reqs)
+		if superseded() {
+			return
+		}
+		for _, task := range taskOrder {
+			reason, bad := reasons[task]
+			if !bad {
+				continue
+			}
+			refused[task] = true
+			f.mu.Lock()
+			delete(f.queued, task)
+			f.mu.Unlock()
+			fmt.Fprintf(os.Stderr, "{\"level\":\"error\",\"msg\":\"model load refused by the price check\",\"task\":%q,\"model\":%q,\"reason\":%q}\n", task, reqs[task].Model, reason)
+			f.instances[task].Refuse(reqs[task], reason)
+		}
+	}
+
 	for _, task := range taskOrder {
 		req, want := reqs[task]
-		if !want {
+		if !want || refused[task] {
 			continue
 		}
 		if superseded() {

@@ -27,7 +27,12 @@ type Config struct {
 	// transcribe engine is the exception: its environment sets it to 0
 	// (models.vllmEnv) and its responses always report false.
 	BatchInvariance bool
-	TeeType         string // TEE type: tdx, sev-snp
+	// PriceCheck turns on fail-closed pricing: before the fleet loads a model
+	// it asks the control plane, in a usage push carrying probe_models,
+	// whether the model has a price, and refuses to load it otherwise. Off
+	// by default: only a control plane that knows probe_models can answer.
+	PriceCheck bool
+	TeeType    string // TEE type: tdx, sev-snp
 
 	// RoothashDir is the directory written by disk-mounter on the host
 	// containing per-model dm-verity root hashes (one file per model,
@@ -162,6 +167,8 @@ func Parse(args []string) (*Config, error) {
 		"vLLM version (env: VLLM_VERSION)")
 	fs.BoolVar(&cfg.BatchInvariance, "batch-invariance", envOr("VLLM_BATCH_INVARIANT", "0") == "1",
 		"Whether the vLLM engines run batch-invariant kernels; reported in the reproducibility block (env: VLLM_BATCH_INVARIANT, inherited by vLLM)")
+	fs.BoolVar(&cfg.PriceCheck, "price-check", envOr("CAI_PRICE_CHECK", "0") == "1",
+		"Refuse to load a model the control plane has no price for (env: CAI_PRICE_CHECK=1)")
 	fs.StringVar(&cfg.TeeType, "tee-type", envOr("TEE_TYPE", "tdx"),
 		"TEE type: tdx or sev-snp (env: TEE_TYPE)")
 	fs.StringVar(&cfg.RoothashDir, "roothash-dir", envOr("ROOTHASH_DIR", "/var/lib/enclave-os/model-roothashes"),

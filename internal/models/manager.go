@@ -427,6 +427,35 @@ func (m *Manager) Status() Status {
 	return s
 }
 
+// Serves reports whether this instance is already serving, or loading,
+// exactly the effective request req: Load would be a no-op for it.
+func (m *Manager) Serves(req LoadRequest) bool {
+	req = m.normalizeRequest(req)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return (m.state == StateReady || m.state == StateLoading) && req == m.appliedReq
+}
+
+// Refuse puts the instance in the failed state for req without loading
+// it: whatever it was serving or loading stops, and the status names
+// req's model with reason as its error. Used when the price check
+// refuses a model.
+func (m *Manager) Refuse(req LoadRequest, reason string) {
+	req = m.normalizeRequest(req)
+	_ = m.Unload()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.gen++ // nothing of an earlier load may write state after this
+	m.state = StateFailed
+	m.model = req.Model
+	m.appliedReq = LoadRequest{}
+	m.loadErr = reason
+	m.message = "Failed: " + reason
+	m.loadStart = time.Time{}
+	m.stderrTail = nil
+	m.progress = 0
+}
+
 // IsReady returns true if a model is loaded and serving.
 func (m *Manager) IsReady() bool {
 	m.mu.RLock()

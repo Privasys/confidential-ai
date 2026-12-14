@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // fakeEndpoint answers usage reports and billable-caller checks with a fixed
@@ -55,7 +56,11 @@ func reporterFor(relay, legacy *fakeEndpoint) *Reporter {
 	if legacy != nil {
 		cfg.AccountID, cfg.ReportURL, cfg.ReportToken = "acct", legacy.srv.URL+"/enclave/ai-usage", "usage-token"
 	}
-	return New(cfg)
+	r := New(cfg)
+	if r != nil {
+		r.retryDelays = []time.Duration{time.Millisecond, time.Millisecond}
+	}
+	return r
 }
 
 func sample() []usage {
@@ -116,8 +121,9 @@ func TestRelayUpstreamFailureIsTransient(t *testing.T) {
 	if legacy.calls.Load() != 0 {
 		t.Fatal("a 502 from the relay is transient: no fallback to the direct endpoint")
 	}
-	if relay.calls.Load() != 2 {
-		t.Fatalf("the relay must be tried again after a 502: %d calls", relay.calls.Load())
+	// Each send makes three attempts (two retries), all at the relay.
+	if relay.calls.Load() != 6 {
+		t.Fatalf("the relay must be tried again after a 502: %d calls, want 6", relay.calls.Load())
 	}
 }
 

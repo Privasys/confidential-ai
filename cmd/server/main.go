@@ -34,15 +34,6 @@ func main() {
 			"models_dir": cfg.ModelsDir,
 			"state_file": cfg.StateFile,
 		})
-		if restored, err := fleet.RestoreFromDisk(); err != nil {
-			logJSON("warn", "model auto-restore failed", map[string]string{"error": err.Error()})
-		} else if len(restored) > 0 {
-			fields := map[string]string{}
-			for task, model := range restored {
-				fields[string(task)] = model
-			}
-			logJSON("info", "model auto-restore initiated", fields)
-		}
 	} else {
 		logJSON("info", "legacy mode (vLLM managed by entrypoint)", nil)
 	}
@@ -61,6 +52,21 @@ func main() {
 	h.StartBilling(ctx)
 	h.StartDigestStamper(ctx)
 	h.RestorePersistedBilling()
+
+	// Restore the saved model set only now: with --price-check the restore
+	// asks the control plane for prices through the billing reporter, which
+	// the lines above have just configured.
+	if fleet != nil {
+		if restored, err := fleet.RestoreFromDisk(); err != nil {
+			logJSON("warn", "model auto-restore failed", map[string]string{"error": err.Error()})
+		} else if len(restored) > 0 {
+			fields := map[string]string{}
+			for task, model := range restored {
+				fields[string(task)] = model
+			}
+			logJSON("info", "model auto-restore initiated", fields)
+		}
+	}
 
 	logJSON("info", "confidential-ai server starting", map[string]string{
 		"listen":       cfg.Listen,

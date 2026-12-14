@@ -149,6 +149,12 @@ func New(cfg *config.Config, fleet *models.Fleet) *Handler {
 		h.billing.Store(rep)
 		log.Printf("[billing] inference metering enabled (relay=%t, account=%s, model=%s)", relayURL != "", cfg.BillingAccountID, modelSlug)
 	}
+	// Fail-closed pricing (off unless --price-check): every model load,
+	// boot restores included, waits for the control plane to confirm a price.
+	if cfg.PriceCheck && fleet != nil {
+		fleet.SetPriceCheck(h.checkPrices)
+		log.Printf("[billing] price check on: a model without a price will not load")
+	}
 	return h
 }
 
@@ -1509,6 +1515,7 @@ func (h *Handler) metrics(w http.ResponseWriter, _ *http.Request) {
 	fmt.Fprintf(w, "# HELP confidential_ai_requests_failed_total Failed inference requests.\n")
 	fmt.Fprintf(w, "# TYPE confidential_ai_requests_failed_total counter\n")
 	fmt.Fprintf(w, "confidential_ai_requests_failed_total %d\n", h.requestsFailed.Load())
+	billing.WritePrometheus(w)
 	h.writeEngineMetrics(w)
 }
 

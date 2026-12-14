@@ -20,6 +20,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"sync"
@@ -91,6 +94,10 @@ type reportRequest struct {
 	AccountID string            `json:"account_id,omitempty"`
 	Model     string            `json:"model"`
 	Requests  []reportRequestLn `json:"requests"`
+	// ProbeModels asks whether each model id has a price (ProbePrices); the
+	// answer's "models" object carries one verdict per id. At most
+	// MaxProbeModels.
+	ProbeModels []string `json:"probe_models,omitempty"`
 }
 
 type reportRequestLn struct {
@@ -111,10 +118,26 @@ type reportRequestLn struct {
 	OutputTokens int64  `json:"output_tokens"`
 }
 
-// reportResponse is the AI-usage endpoint's reply.
+// reportResponse is the AI-usage endpoint's reply, decoded on 200 and on
+// 422 alike.
 type reportResponse struct {
 	Frozen  bool `json:"frozen"`
 	Metered int  `json:"metered"`
+	// Models is an object of price verdicts keyed by model id when the push
+	// carried probe_models, and on a 422 push the list of unpriced models
+	// whose lines were refused. Absent from a control plane that predates
+	// fail-closed pricing.
+	Models json.RawMessage `json:"models,omitempty"`
+	// Error is the endpoint's reason: "unpriced models" on a 422 push, or
+	// why the price catalog could not be read (every probed model is then
+	// unpriced).
+	Error string `json:"error,omitempty"`
+}
+
+// PriceVerdict is the control plane's answer for one probed model.
+type PriceVerdict struct {
+	Priced           bool  `json:"priced"`
+	PriceBookVersion int64 `json:"price_book_version"`
 }
 
 // Reporter batches inference token usage and pushes it to the management
@@ -143,7 +166,16 @@ type Reporter struct {
 	flushEvery time.Duration
 	// maxBatch caps how many requests are coalesced into a single POST.
 	maxBatch int
+	// retryDelays are the waits before each resend of a batch that failed
+	// on the transport or with a 5xx; retryBudget caps the time a batch
+	// may spend in retries. See send.
+	retryDelays []time.Duration
+	retryBudget time.Duration
 }
+
+// defaultRetryDelays: five resends over about 31 s of waiting, inside the
+// one-minute retryBudget once the request timeouts are counted.
+var defaultRetryDelays = []time.Duration{1 * time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second}
 
 // New returns a Reporter, or nil when metering is disabled by config. Call
 // Start to begin the background reporting loop.
@@ -158,6 +190,9 @@ func New(cfg Config) *Reporter {
 		probeEvery: 30 * time.Second,
 		flushEvery: 2 * time.Second,
 		maxBatch:   256,
+
+		retryDelays: defaultRetryDelays,
+		retryBudget: time.Minute,
 	}
 }
 
@@ -254,7 +289,76 @@ func (r *Reporter) loop(ctx context.Context) {
 
 // send posts a batch to the AI-usage endpoint and updates the freeze state
 // from the response. A nil/empty batch is a pure balance probe.
+//
+// Outcomes:
+//   - 200: done; the freeze state is taken from the answer.
+//   - 422 (unpriced models): final. The control plane metered the priced
+//     lines of the batch and refused the rest, so nothing is resent; the
+//     refused lines are logged at ERROR and counted per model.
+//   - a transport error or a 5xx (502, 503, 504 included): the SAME batch is
+//     resent after each of retryDelays, within retryBudget. Request ids are
+//     idempotent on the control plane, so a resend after a lost answer never
+//     double-charges. After the last attempt the lines are logged at ERROR
+//     and counted as dropped.
+//   - any other status: final, logged and counted as dropped.
+//
+// The relay's "cannot relay" answers (404, 403, 503) still fall back to the
+// direct endpoint within one attempt (push). Retries run on the reporting
+// loop's goroutine: Record never blocks (it drops on a full queue, as
+// before), and lines keep their order because one batch is in flight at a
+// time. A balance probe (empty batch) is not retried: the next tick asks
+// again.
 func (r *Reporter) send(ctx context.Context, batch []usage) {
+	body := r.reportBody(batch)
+	start := time.Now()
+	for attempt := 0; ; attempt++ {
+		status, out, err := r.push(ctx, body)
+		if !errors.Is(err, errNoEndpoint) {
+			pushMetrics.lastStatus.Store(int64(status)) // 0: transport error
+			pushMetrics.lastStatusSet.Store(true)
+		}
+		var reason string
+		switch {
+		case errors.Is(err, errNoEndpoint):
+			log.Printf("[billing] usage not reported: no relay and no direct endpoint")
+			r.drop(batch, "no relay and no direct endpoint")
+			return
+		case err == nil && status == http.StatusOK:
+			r.frozen.Store(out.Frozen)
+			return
+		case err == nil && status == http.StatusUnprocessableEntity:
+			r.unpriced(batch, out)
+			return
+		case err == nil && status < 500:
+			log.Printf("[billing] usage report status %d (final)", status)
+			r.drop(batch, fmt.Sprintf("status %d", status))
+			return
+		case err != nil:
+			reason = err.Error()
+		default:
+			reason = fmt.Sprintf("status %d", status)
+		}
+		if len(batch) == 0 {
+			log.Printf("[billing] balance probe failed: %s", reason)
+			return
+		}
+		if attempt >= len(r.retryDelays) || time.Since(start)+r.retryDelays[attempt] > r.retryBudget {
+			r.drop(batch, fmt.Sprintf("%s after %d attempts", reason, attempt+1))
+			return
+		}
+		wait := r.retryDelays[attempt]
+		log.Printf("[billing] usage report failed (%s); resending %d lines in %v", reason, len(batch), wait)
+		select {
+		case <-ctx.Done():
+			r.drop(batch, reason+"; shutting down")
+			return
+		case <-time.After(wait):
+		}
+	}
+}
+
+// reportBody builds the wire body for a batch.
+func (r *Reporter) reportBody(batch []usage) reportRequest {
 	body := reportRequest{
 		AccountID: r.cfg.AccountID,
 		Model:     r.cfg.Model,
@@ -272,39 +376,149 @@ func (r *Reporter) send(ctx context.Context, batch []usage) {
 			OutputTokens: u.OutputTokens,
 		})
 	}
+	return body
+}
+
+// errNoEndpoint: neither the relay nor the direct endpoint can be used.
+var errNoEndpoint = errors.New("no relay and no direct endpoint")
+
+// push makes one attempt: through the manager relay when it is available,
+// and to the direct endpoint when the relay is not configured or answers
+// that it cannot relay (relayUnavailable). Any other relay answer, a 502
+// included, is the attempt's outcome.
+func (r *Reporter) push(ctx context.Context, body reportRequest) (int, reportResponse, error) {
 	if r.useRelay() {
 		relayed := body
 		relayed.AccountID = ""
 		status, out, err := r.post(ctx, r.cfg.RelayURL+"/usage", r.cfg.RelayToken, relayed)
-		switch {
-		case err != nil:
-			log.Printf("[billing] usage relay failed: %v", err)
-			return
-		case status == http.StatusOK:
-			r.frozen.Store(out.Frozen)
-			return
-		case !r.relayUnavailable(status):
-			// 502: the control plane is unreachable from the enclave, a
-			// transient failure like a failed direct call.
-			log.Printf("[billing] usage relay status %d", status)
-			return
+		if err != nil || !r.relayUnavailable(status) {
+			return status, out, err
 		}
 		// The manager cannot relay: report directly, as before.
 	}
 	if !r.cfg.legacy() {
-		log.Printf("[billing] usage not reported: no relay and no direct endpoint")
+		return 0, reportResponse{}, errNoEndpoint
+	}
+	return r.post(ctx, r.cfg.ReportURL, r.cfg.ReportToken, body)
+}
+
+// lineModel is the model a line is metered under: its own slug, or the
+// batch-level default it was elided for.
+func (r *Reporter) lineModel(u usage) string {
+	if u.Model != "" {
+		return u.Model
+	}
+	return r.cfg.Model
+}
+
+// unpriced handles a 422: the control plane metered the batch's priced
+// lines and refused those of the models it lists.
+func (r *Reporter) unpriced(batch []usage, out reportResponse) {
+	var models []string
+	_ = json.Unmarshal(out.Models, &models)
+	refused := map[string]bool{}
+	for _, m := range models {
+		refused[m] = true
+	}
+	var ids []string
+	for _, u := range batch {
+		if m := r.lineModel(u); refused[m] {
+			pushMetrics.addUnpriced(m, 1)
+			ids = append(ids, u.RequestID)
+		}
+	}
+	log.Printf("[billing] ERROR: usage refused for unpriced models %v (%s): %d of %d lines not metered %v; %d metered",
+		models, out.Error, len(ids), len(batch), ids, out.Metered)
+}
+
+// drop gives a batch up: logged at ERROR with its request ids and counted.
+func (r *Reporter) drop(batch []usage, reason string) {
+	if len(batch) == 0 {
 		return
 	}
-	status, out, err := r.post(ctx, r.cfg.ReportURL, r.cfg.ReportToken, body)
-	if err != nil {
-		log.Printf("[billing] usage report failed: %v", err)
-		return
+	ids := make([]string, len(batch))
+	for i, u := range batch {
+		ids[i] = u.RequestID
 	}
-	if status != http.StatusOK {
-		log.Printf("[billing] usage report status %d", status)
-		return
+	pushMetrics.dropped.Add(int64(len(batch)))
+	log.Printf("[billing] ERROR: %d usage lines dropped (%s): %v", len(batch), reason, ids)
+}
+
+// MaxProbeModels is the most model ids one price probe may carry.
+const MaxProbeModels = 32
+
+// ErrNoPriceVerdicts means the control plane answered without a "models"
+// object, which is what a control plane that predates probe_models does.
+var ErrNoPriceVerdicts = errors.New("the control plane's answer carries no price verdicts")
+
+// ProbePrices asks the control plane, in one usage push carrying
+// probe_models and no lines, whether each model id has a price. The answer
+// is read on 200 and 422 alike. Any failure is an error: a transport error,
+// another status, an answer without the "models" object, or one carrying
+// "error" (the price catalog could not be read). A model missing from the
+// returned map has no verdict; callers treat it as unpriced.
+//
+// Retries like a usage push (send): a transport error or a 5xx is asked
+// again after each of retryDelays within retryBudget, so a control-plane
+// restart overlapping a boot does not leave the models refused. Any other
+// answer is definitive at once: 200/422 (with or without verdicts, with or
+// without "error") and any other 4xx. When the retries run out, or ctx ends,
+// the last failure is returned, so the caller still refuses.
+func (r *Reporter) ProbePrices(ctx context.Context, ids []string) (map[string]PriceVerdict, error) {
+	if r == nil {
+		return nil, errors.New("metering is not configured")
 	}
-	r.frozen.Store(out.Frozen)
+	if len(ids) == 0 {
+		return map[string]PriceVerdict{}, nil
+	}
+	if len(ids) > MaxProbeModels {
+		return nil, fmt.Errorf("%d models to probe, at most %d", len(ids), MaxProbeModels)
+	}
+	body := r.reportBody(nil)
+	body.ProbeModels = ids
+	start := time.Now()
+	var status int
+	var out reportResponse
+	for attempt := 0; ; attempt++ {
+		var err error
+		status, out, err = r.push(ctx, body)
+		if errors.Is(err, errNoEndpoint) {
+			return nil, err
+		}
+		if err == nil && status < 500 {
+			break // a definitive answer
+		}
+		if err == nil {
+			err = fmt.Errorf("status %d", status)
+		}
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		if attempt >= len(r.retryDelays) || time.Since(start)+r.retryDelays[attempt] > r.retryBudget {
+			return nil, fmt.Errorf("%w (after %d attempts)", err, attempt+1)
+		}
+		wait := r.retryDelays[attempt]
+		log.Printf("[billing] price probe failed (%v); asking again in %v", err, wait)
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(wait):
+		}
+	}
+	if status != http.StatusOK && status != http.StatusUnprocessableEntity {
+		return nil, fmt.Errorf("status %d", status)
+	}
+	if status == http.StatusOK {
+		r.frozen.Store(out.Frozen)
+	}
+	var verdicts map[string]PriceVerdict
+	if len(out.Models) == 0 || json.Unmarshal(out.Models, &verdicts) != nil || verdicts == nil {
+		return nil, ErrNoPriceVerdicts
+	}
+	if out.Error != "" {
+		return verdicts, fmt.Errorf("the control plane could not read its prices: %s", out.Error)
+	}
+	return verdicts, nil
 }
 
 // useRelay reports whether the next call should go through the manager.
@@ -336,7 +550,7 @@ func (r *Reporter) relayUnavailable(status int) bool {
 	return true
 }
 
-// post sends one JSON report and decodes the reply on a 200.
+// post sends one JSON report and decodes the reply on a 200 or a 422.
 func (r *Reporter) post(ctx context.Context, url, token string, body reportRequest) (int, reportResponse, error) {
 	var out reportResponse
 	buf, err := json.Marshal(body)
@@ -358,8 +572,13 @@ func (r *Reporter) post(ctx context.Context, url, token string, body reportReque
 		return 0, out, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusOK {
-		err = json.NewDecoder(resp.Body).Decode(&out)
+	switch resp.StatusCode {
+	case http.StatusOK:
+		err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out)
+	case http.StatusUnprocessableEntity:
+		// Final whatever its body says: a body that does not decode only
+		// loses the detail of which models were refused.
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out)
 	}
 	return resp.StatusCode, out, err
 }

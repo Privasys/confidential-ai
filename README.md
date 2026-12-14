@@ -88,6 +88,12 @@ cd <snapshot> && find -L . -type f ! -name '.*' | sed 's|^\./||' | LC_ALL=C sort
 
 A Hugging Face weight file is stored under its SHA-256; its content is checked against that name the first time it is used, and a file that does not match fails the load. `/.well-known/served-models` lists each model with its digest and the manifest's files, so a client can check every file against the hash the publisher lists; the chat model's digest is also stamped into the certificate as OID `1.3.6.1.4.1.65230.5.4.5`.
 
+## Metering
+
+Usage is pushed to the control plane in batches (through the enclave manager's relay, or directly). A push that fails on the transport or with a 5xx is resent, the same batch with the same request ids, after 1, 2, 4, 8 and 16 s within about a minute; then its lines are dropped and logged. A 422 (a model without a price) is final: the control plane metered the priced lines and the refused ones are logged and counted. `/metrics` carries `cai_billing_unpriced_lines_total{model}`, `cai_billing_dropped_lines_total` and `cai_billing_last_push_status`.
+
+With `--price-check` (env `CAI_PRICE_CHECK=1`, off by default) no model loads, boot restores included, until the control plane confirms it has a price for the model's canonical id: one probe per load request carries every model about to load, and a model without a price, or any failure to get an answer, ends its load in the failed state with the reason. A model already serving the identical request is not probed again.
+
 ## Building
 
 ```bash

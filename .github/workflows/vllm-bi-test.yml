@@ -122,6 +122,6 @@ jobs:
             Q4_HEAD=4ac6f49ea87378192fa8cbd880fcb83e562c1508
             STEPS=env transcribe
             QWEN4_TEST_GPU_GIB=3
-            CAI_IMAGE=ghcr.io/privasys/confidential-ai@sha256:4129b3048f2d6a3a910e8d22bccfec4547ed525109a67d948ed7f724d1d1c766
+            CAI_IMAGE=ghcr.io/privasys/confidential-ai@sha256:854aa0c06584246509f055dbf5c53e220260f43ce665258204c79612542956bd
           provenance: false
           sbom: false

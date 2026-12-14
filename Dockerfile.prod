@@ -289,6 +289,11 @@ RUN cd /usr/local/lib/python3.12/dist-packages && \
 # its responses report batch_invariance false.
 ENV VLLM_BATCH_INVARIANT=1
 
+# Fail-closed prices: before loading any model, CAI asks the control plane
+# (credit-ledger v0.11.0 + control plane v0.40.144, live 2026-12-14) whether
+# it has a price, and refuses to load an unpriced one.
+ENV CAI_PRICE_CHECK=1
+
 # Model Runner V1, not the V2 that v0.29.0 made the default (#53183). On a
 # TDX guest with the H100 in confidential-computing mode, V2's first decode
 # step dies with a CUDA device-side assert (ATen ScatterGatherKernel "index

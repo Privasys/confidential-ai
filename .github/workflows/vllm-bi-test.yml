@@ -120,8 +120,8 @@ jobs:
           tags: ghcr.io/privasys/vllm-bi-test:qwen4
           build-args: |
             Q4_HEAD=4ac6f49ea87378192fa8cbd880fcb83e562c1508
-            STEPS=env qsa-bi qsa-bi-nofix ple-bi
+            STEPS=env transcribe
             QWEN4_TEST_GPU_GIB=3
-            CAI_IMAGE=ghcr.io/privasys/confidential-ai@sha256:0225c446f2e228b9f6fc9f149c2b47b77aa5fa34f5928cb09247a07ab33562cb
+            CAI_IMAGE=ghcr.io/privasys/confidential-ai@sha256:4129b3048f2d6a3a910e8d22bccfec4547ed525109a67d948ed7f724d1d1c766
           provenance: false
           sbom: false

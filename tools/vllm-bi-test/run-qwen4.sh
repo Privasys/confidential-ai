@@ -95,5 +95,7 @@ run bi-suite env VLLM_TEST_MODEL="$(cat $LOGS/m4-path)" HF_HUB_OFFLINE=1 VLLM_GP
 run bench-bi-triton bash /opt/bi-test/bench-qwen4.sh bi-triton --gdn-prefill-backend triton
 run bench-bi-flashinfer bash /opt/bi-test/bench-qwen4.sh bi-flashinfer
 run bench-nobi env VLLM_BATCH_INVARIANT=0 bash /opt/bi-test/bench-qwen4.sh nobi
+# Cohere Transcribe 2 nano beside Confidential AI (no batch invariance).
+run transcribe python3 /opt/bi-test/transcribe-check.py "$LOGS"
 status all done
 wait

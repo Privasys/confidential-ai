@@ -22,8 +22,9 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Create the model fleet for dynamic model loading (generate + embed +
-	// rerank instances, one vLLM subprocess each on vllmPort+0/+1/+2).
+	// Create the model fleet for dynamic model loading (generate, embed,
+	// rerank and transcribe instances, one vLLM subprocess each on
+	// vllmPort+0/+1/+2/+3).
 	// If --models-dir points to an existing directory, enable dynamic mode.
 	// Otherwise fall back to legacy mode (vLLM started by entrypoint.sh).
 	var fleet *models.Fleet

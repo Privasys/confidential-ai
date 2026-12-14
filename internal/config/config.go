@@ -23,7 +23,9 @@ type Config struct {
 	VLLMVersion  string // vLLM version string
 	// BatchInvariance mirrors VLLM_BATCH_INVARIANT, the variable every
 	// vLLM engine this process starts inherits (Dockerfile.prod sets it):
-	// the reproducibility block reports what the engine actually runs.
+	// the reproducibility block reports what the engine actually runs. The
+	// transcribe engine is the exception: its environment sets it to 0
+	// (models.vllmEnv) and its responses always report false.
 	BatchInvariance bool
 	TeeType         string // TEE type: tdx, sev-snp
 

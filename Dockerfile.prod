@@ -279,7 +279,10 @@ RUN cd /usr/local/lib/python3.12/dist-packages && \
 # Every engine this image starts runs batch-invariant: a request's tokens no
 # longer depend on what else vLLM batched with it, so the same seed, prompt
 # and clock reproduce a reply byte for byte under concurrent traffic. The
-# Go proxy reads the same variable for the reproducibility block.
+# Go proxy reads the same variable for the reproducibility block. The one
+# exception is the speech-to-text (transcribe) engine, whose environment the
+# proxy sets to VLLM_BATCH_INVARIANT=0 (internal/models/manager.go, vllmEnv);
+# its responses report batch_invariance false.
 ENV VLLM_BATCH_INVARIANT=1
 
 # Model Runner V1, not the V2 that v0.29.0 made the default (#53183). On a

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -228,25 +229,92 @@ func manifestDigest(entries []ManifestEntry) string {
 // covers every file in the snapshot. With the whole commit present, the
 // digest is a function of the published commit alone, and anyone can check
 // it against the repository at that commit. Files already in the cache are
-// not downloaded again. A failure is logged and the load goes on: vLLM then
-// fetches what it needs, as before.
-func fetchFullSnapshot(ctx context.Context, repoID string) error {
-	if !strings.Contains(repoID, "/") || filepath.IsAbs(repoID) {
-		return nil // a local directory, not a Hugging Face id
+// not downloaded again. For an unpinned model a failure is logged and the
+// load goes on: vLLM then fetches what it needs, as before. revision, when
+// set, is the commit to fetch instead of main (see resolvePinnedSnapshot).
+// It returns the snapshot directory the hub client wrote.
+func fetchFullSnapshot(ctx context.Context, repoID, revision string) (string, error) {
+	if !isHubID(repoID) {
+		return "", nil // a local directory, not a Hugging Face id
 	}
 	cmd := exec.CommandContext(ctx, "python3", "-c",
-		"import sys\nfrom huggingface_hub import snapshot_download\nsnapshot_download(repo_id=sys.argv[1], cache_dir=sys.argv[2])",
-		repoID, hfHubDir())
+		"import sys\nfrom huggingface_hub import snapshot_download\n"+
+			"print(snapshot_download(repo_id=sys.argv[1], cache_dir=sys.argv[2], revision=sys.argv[3] or None))",
+		repoID, hfHubDir(), revision)
 	cmd.Env = append(os.Environ(), "HF_HUB_DISABLE_PROGRESS_BARS=1")
-	out, err := cmd.CombinedOutput()
+	out, err := cmd.Output()
 	if err != nil {
 		tail := strings.TrimSpace(string(out))
+		if ee, ok := err.(*exec.ExitError); ok {
+			tail = strings.TrimSpace(string(ee.Stderr))
+		}
 		if len(tail) > 400 {
 			tail = tail[len(tail)-400:]
 		}
-		return fmt.Errorf("%v: %s", err, tail)
+		return "", fmt.Errorf("%v: %s", err, tail)
 	}
-	return nil
+	// The path is the last line printed; anything before it is chatter.
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	return strings.TrimSpace(lines[len(lines)-1]), nil
+}
+
+// fetchSnapshot is fetchFullSnapshot; tests replace it so no test ever
+// reaches the network.
+var fetchSnapshot = fetchFullSnapshot
+
+// isHubID reports whether id names a Hugging Face repository rather than a
+// local directory.
+func isHubID(id string) bool {
+	return strings.Contains(id, "/") && !filepath.IsAbs(id)
+}
+
+// IsCommitRevision reports whether rev is a full Hugging Face commit id (40
+// lowercase hex characters). A pin must be a commit: a branch or tag name
+// can be moved to other weights after the pin was set.
+func IsCommitRevision(rev string) bool {
+	if len(rev) != 40 {
+		return false
+	}
+	for _, c := range rev {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// resolvePinnedSnapshot fetches repoID at commit revision and returns the
+// snapshot directory holding exactly that commit. It refuses, rather than
+// guesses, when the model is not a Hugging Face repository, when the hub
+// client hands back a different commit, or when the commit's snapshot is
+// not on the volume. A fetch failure is not fatal on its own: a restore
+// without network still serves the pinned commit already downloaded.
+func resolvePinnedSnapshot(ctx context.Context, repoID, revision string) (string, error) {
+	if !IsCommitRevision(revision) {
+		return "", fmt.Errorf("revision %q is not a full commit id (40 lowercase hex characters)", revision)
+	}
+	if !isHubID(repoID) {
+		return "", fmt.Errorf("revision %s is set but %q is not a Hugging Face repository", revision, repoID)
+	}
+	want := filepath.Join(hfHubDir(), hubRepoDir(repoID), "snapshots", revision)
+	got, err := fetchSnapshot(ctx, repoID, revision)
+	if err != nil {
+		log.Printf("[models] fetching %s at %s failed, looking for the commit on the volume: %v", repoID, revision, err)
+		got = want
+	}
+	if got == "" {
+		got = want
+	}
+	if base := filepath.Base(got); base != revision {
+		return "", fmt.Errorf("pinned to commit %s but the hub returned commit %s for %s; refusing to serve it", revision, base, repoID)
+	}
+	if info, statErr := os.Stat(got); statErr != nil || !info.IsDir() {
+		if err != nil {
+			return "", fmt.Errorf("commit %s of %s is not on the volume and could not be fetched: %v", revision, repoID, err)
+		}
+		return "", fmt.Errorf("commit %s of %s is not on the volume after the fetch", revision, repoID)
+	}
+	return got, nil
 }
 
 // snapshotRevision returns the commit a Hugging Face snapshot directory

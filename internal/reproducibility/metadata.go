@@ -81,6 +81,23 @@ type PoolingMetadata struct {
 	ImageDigest string `json:"image_digest,omitempty"`
 	TeeType     string `json:"tee_type"`
 	Timestamp   string `json:"timestamp"`
+
+	// BatchInvariance is set only on transcription responses, and always to
+	// false: the transcribe engine runs without batch-invariant kernels
+	// (VLLM_BATCH_INVARIANT=0), so its output can depend on what else was
+	// batched with the request. Nil, and so absent from the JSON, on
+	// embed/rerank, whose block is unchanged.
+	BatchInvariance *bool `json:"batch_invariance,omitempty"`
+}
+
+// NewTranscriptionMetadata creates the reproducibility block for a
+// /v1/audio/transcriptions response: the pooling block's attested facts
+// (which model, which serving stack) plus batch_invariance false.
+func NewTranscriptionMetadata(model, modelDigest, vllmVersion, cudaVersion, gpu, imageDigest, teeType string) *PoolingMetadata {
+	m := NewPoolingMetadata("transcribe", model, modelDigest, vllmVersion, cudaVersion, gpu, imageDigest, teeType)
+	invariant := false
+	m.BatchInvariance = &invariant
+	return m
 }
 
 // NewPoolingMetadata creates the reproducibility block for an
@@ -136,8 +153,8 @@ func NewMetadata(
 		// reply byte for byte under concurrent traffic; false means only
 		// a request that ran alone reproduces (measured 2026-09-10).
 		BatchInvariance: batchInvariance,
-		ImageDigest:        imageDigest,
-		TeeType:            teeType,
-		Timestamp:          time.Now().UTC().Format(time.RFC3339),
+		ImageDigest:     imageDigest,
+		TeeType:         teeType,
+		Timestamp:       time.Now().UTC().Format(time.RFC3339),
 	}
 }

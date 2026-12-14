@@ -2,7 +2,7 @@
 
 Attested, reproducible LLM inference for confidential virtual machines (Intel TDX with an NVIDIA H100 in confidential-computing mode).
 
-A Go proxy in front of [vLLM](https://github.com/vllm-project/vllm) that serves one chat model and, optionally, an embedding model and a reranker on the same GPU. It speaks both the **OpenAI** (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`) and the **Anthropic Messages** (`/v1/messages`) wires, authenticates every caller, meters usage per caller, and can return a reproducibility record that lets anyone replay a response byte for byte on the same image and hardware.
+A Go proxy in front of [vLLM](https://github.com/vllm-project/vllm) that serves one chat model and, optionally, an embedding model, a reranker and a speech-to-text model on the same GPU. It speaks both the **OpenAI** (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/audio/transcriptions`) and the **Anthropic Messages** (`/v1/messages`) wires, authenticates every caller, meters usage per caller, and can return a reproducibility record that lets anyone replay a response byte for byte on the same image and hardware.
 
 ## Architecture
 
@@ -10,7 +10,8 @@ A Go proxy in front of [vLLM](https://github.com/vllm-project/vllm) that serves 
 caller ──RA-TLS──> confidential-ai proxy ($PORT)
                      ├─> vLLM generate  :8000   chat / messages / completions
                      ├─> vLLM embed     :8001   embeddings   (optional)
-                     └─> vLLM rerank    :8002   rerank       (optional)
+                     ├─> vLLM rerank    :8002   rerank       (optional)
+                     └─> vLLM transcribe :8003  transcriptions (optional, not batch invariant)
                                     └── one H100, GPU memory split between them
 ```
 
@@ -31,6 +32,7 @@ vLLM listens on loopback only; every request goes through the proxy. The proxy:
 | `POST /v1/completions` | OpenAI text completions | caller |
 | `POST /v1/embeddings` | Embeddings from the embed model | caller |
 | `POST /v1/rerank` | Reranking from the rerank model | caller |
+| `POST /v1/audio/transcriptions` | Speech to text from the transcribe model (multipart, up to 25 MiB, metered per audio second) | caller |
 | `GET /v1/models` | Served models (vLLM listing) | none |
 | `POST /v1/models/load`, `/v1/models/unload` | Declare or drop the model set | app owner or admin |
 | `GET /v1/models/status` | Load state and progress per model | none |
@@ -41,7 +43,7 @@ vLLM listens on loopback only; every request goes through the proxy. The proxy:
 | `POST /configure` | Billing account and usage-report endpoint | app owner or admin, or the platform |
 | `GET /metrics` | Prometheus counters | none |
 
-Chat, Messages, completions and `/v1/models` answer as soon as the chat model is up; embeddings and rerank wait for their own model. `/readiness` stays 503 until all of them are loaded.
+Chat, Messages, completions and `/v1/models` answer as soon as the chat model is up; embeddings, rerank and transcriptions wait for their own model. `/readiness` stays 503 until all of them are loaded.
 
 **Callers** reach the proxy only through the platform: attested apps over mutual RA-TLS (identified by app id), and people over the sealed transport (identified by their Privasys ID subject), which is also how `privasys apps call` reaches it. The proxy also accepts a Privasys ID access token as `Authorization: Bearer` or `x-api-key`, the headers OpenAI and Anthropic clients send. A caller without a funded Privasys account gets `402`.
 
@@ -76,7 +78,7 @@ On chat completions it is a top-level key (or one `data:` frame before `[DONE]` 
 
 ## Models
 
-`POST /v1/models/load` declares the whole set in one call (`model`, optional `embedding_model` and `rerank_model`, plus per-model vLLM settings such as `max_model_len`, `kv_cache_dtype`, `max_num_seqs`). A model is a Hugging Face repository id, downloaded once into the app's encrypted volume, or a directory under `/models`. The set is saved on the volume and reloaded at every boot. Weights are read with vLLM's multi-threaded loader (`load_threads`, default 8). `prune_unused_weights: true` deletes, before loading, the stored weights of every model outside the request, to swap one large model for another on a volume too small for both; the next load of a deleted model downloads it again.
+`POST /v1/models/load` declares the whole set in one call (`model`, optional `embedding_model`, `rerank_model` and `transcribe_model`, plus per-model vLLM settings such as `max_model_len`, `kv_cache_dtype`, `max_num_seqs`). A model is a Hugging Face repository id, downloaded once into the app's encrypted volume, or a directory under `/models`. A Hugging Face model can be pinned to one commit with `revision` (and `embedding_revision`, `rerank_revision`, `transcribe_revision` for the sidecars): the instance then serves exactly that commit or fails the load, and an unpinned model is logged as such (see `models/README.md`). The set is saved on the volume and reloaded at every boot. Weights are read with vLLM's multi-threaded loader (`load_threads`, default 8). `prune_unused_weights: true` deletes, before loading, the stored weights of every model outside the request, to swap one large model for another on a volume too small for both; the next load of a deleted model downloads it again.
 
 Each model's digest covers every byte vLLM reads. For a model on a dm-verity disk it is the disk's root hash. For a Hugging Face model, the whole published commit is fetched before vLLM starts, so the digest depends on that commit alone, not on which files a vLLM version happens to download; `/.well-known/served-models` names the commit as `revision`. The digest is the SHA-256 of a manifest in `sha256sum` format, one line per file (dotfiles excluded) sorted by path, which anyone can recompute from the same files:
 

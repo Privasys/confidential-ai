@@ -44,9 +44,15 @@ type Handler struct {
 	// engine this proxy supervises, so the key never needs to persist.
 	saltKey []byte
 
-	// fleet coordinates the vLLM instances (generate + embed + rerank).
-	// nil in legacy mode (vLLM started by entrypoint.sh, single model).
+	// fleet coordinates the vLLM instances (generate, embed, rerank,
+	// transcribe). nil in legacy mode (vLLM started by entrypoint.sh,
+	// single model).
 	fleet *models.Fleet
+
+	// taskInstance, when non-nil, replaces fleet.Instance for the routes
+	// that read one instance (transcribe.go): tests serve a ready instance
+	// from a fake upstream without starting vLLM. nil in production.
+	taskInstance func(models.Task) servingInstance
 
 	// oidcVerifier is non-nil when OIDCIssuer is configured. It validates
 	// platform bearer tokens offline (JWKS) so privileged endpoints
@@ -232,7 +238,7 @@ func (h *Handler) pollUpstreamReady() {
 
 // IsReady returns whether inference is available. In fleet mode this is
 // the AGGREGATE readiness: every configured model (generate + embed +
-// rerank as desired) must be serving — the configure-then-freeze gate
+// rerank + transcribe as desired) must be serving — the configure-then-freeze gate
 // covers all of them.
 func (h *Handler) IsReady() bool {
 	if h.fleet != nil {
@@ -286,6 +292,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/completions", h.completions)
 	mux.HandleFunc("POST /v1/embeddings", h.embeddings)
 	mux.HandleFunc("POST /v1/rerank", h.rerank)
+	mux.HandleFunc("POST /v1/audio/transcriptions", h.transcriptions)
 	mux.HandleFunc("GET /v1/models", h.models)
 	mux.HandleFunc("POST /v1/models", h.models)
 	mux.HandleFunc("POST /v1/models/load", h.requireLoadAuth(h.modelsLoad))
@@ -1154,11 +1161,12 @@ func (h *Handler) readiness(w http.ResponseWriter, _ *http.Request) {
 
 // loadPayload is the body of POST /v1/models/load: the flat generate-model
 // LoadRequest (unchanged wire shape, so existing orchestrators keep
-// working), extended with the fleet's pooling models. The payload is
-// DECLARATIVE: embedding_model / rerank_model absent (or empty) means
-// that instance is not part of the desired state and gets unloaded.
-// Setting `task` to embed/rerank instead addresses a single instance
-// ad-hoc without touching the others (dev/testing path).
+// working), extended with the fleet's pooling and speech-to-text models.
+// The payload is DECLARATIVE: embedding_model / rerank_model /
+// transcribe_model absent (or empty) means that instance is not part of the
+// desired state and gets unloaded. Setting `task` to embed/rerank/transcribe
+// instead addresses a single instance ad-hoc without touching the others
+// (dev/testing path).
 type loadPayload struct {
 	models.LoadRequest
 	// EmbeddingModel is the canonical slug served behind /v1/embeddings
@@ -1167,6 +1175,19 @@ type loadPayload struct {
 	// RerankModel is the canonical slug served behind /v1/rerank
 	// (loaded as sequence classification with `--task score`).
 	RerankModel string `json:"rerank_model,omitempty"`
+	// TranscribeModel is the canonical id served behind
+	// /v1/audio/transcriptions (vLLM's default runner on its own port,
+	// models.TranscribeGPUMemoryUtilization by default, no batch
+	// invariance).
+	TranscribeModel string `json:"transcribe_model,omitempty"`
+	// EmbeddingRevision, RerankRevision and TranscribeRevision pin the
+	// sidecars to one Hugging Face commit each, as the embedded
+	// LoadRequest's `revision` pins the chat model (models.LoadRequest.
+	// Revision). Flat siblings of the *_model fields, so the payload keeps
+	// its one-level shape; each needs its model.
+	EmbeddingRevision  string `json:"embedding_revision,omitempty"`
+	RerankRevision     string `json:"rerank_revision,omitempty"`
+	TranscribeRevision string `json:"transcribe_revision,omitempty"`
 	// PruneUnusedWeights deletes, before the loads, the stored weights of
 	// every model outside this request, so a volume too small for two
 	// large models can swap one for the other. One-shot: it is not part
@@ -1203,6 +1224,30 @@ func (h *Handler) modelsLoad(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if task != models.TaskGenerate && (p.EmbeddingRevision != "" || p.RerankRevision != "" || p.TranscribeRevision != "") {
+		writeError(w, http.StatusBadRequest, "a single-task load is pinned with revision, not the sidecar revision fields")
+		return
+	}
+	// Pins: full commit ids only, and a sidecar's pin needs its model.
+	for _, pin := range []struct{ field, rev, model string }{
+		{"revision", p.Revision, p.Model},
+		{"embedding_revision", p.EmbeddingRevision, p.EmbeddingModel},
+		{"rerank_revision", p.RerankRevision, p.RerankModel},
+		{"transcribe_revision", p.TranscribeRevision, p.TranscribeModel},
+	} {
+		if pin.rev == "" {
+			continue
+		}
+		if !models.IsCommitRevision(pin.rev) {
+			writeError(w, http.StatusBadRequest, pin.field+" must be a full commit id (40 lowercase hex characters)")
+			return
+		}
+		if pin.model == "" {
+			writeError(w, http.StatusBadRequest, pin.field+" is set without its model")
+			return
+		}
+	}
+
 	if task != models.TaskGenerate {
 		// Ad-hoc single-instance load: touch only this task.
 		req := p.LoadRequest
@@ -1217,19 +1262,32 @@ func (h *Handler) modelsLoad(w http.ResponseWriter, r *http.Request) {
 		// overcommit, but 0.27 enforces the budget strictly at engine init
 		// (the last instance found 1.84 GiB free against a 6.3 GiB request
 		// and refused to start; m4, 2026-08-26). When the caller asks for
-		// pooling siblings without an explicit generate utilisation, cap
-		// generate at 0.80 so 0.80+0.08+0.08=0.96 leaves headroom for the
-		// three CUDA contexts. Solo generate keeps the 0.90 default.
-		if p.GPUMemoryUtilization == 0 && (p.EmbeddingModel != "" || p.RerankModel != "") {
-			p.GPUMemoryUtilization = 0.80
+		// sidecars without an explicit generate utilisation, size generate
+		// to what models.DefaultGPUBudget (0.94) leaves after the sidecars'
+		// default slices: 0.74 next to embed + rerank + transcribe
+		// (0.74+0.08+0.08+0.04), 0.78 next to embed + rerank, 0.90 (the
+		// solo default) next to transcribe alone. The rest of the GPU is
+		// headroom for the CUDA contexts. Whatever the values, the fleet
+		// refuses a set that adds up to more than 1.0 (Fleet.apply).
+		reqs := map[models.Task]models.LoadRequest{}
+		var sidecars []models.Task
+		for _, s := range []struct {
+			task       models.Task
+			model, rev string
+		}{
+			{models.TaskEmbed, p.EmbeddingModel, p.EmbeddingRevision},
+			{models.TaskRerank, p.RerankModel, p.RerankRevision},
+			{models.TaskTranscribe, p.TranscribeModel, p.TranscribeRevision},
+		} {
+			if s.model != "" {
+				reqs[s.task] = models.LoadRequest{Task: s.task, Model: s.model, Revision: s.rev}
+				sidecars = append(sidecars, s.task)
+			}
 		}
-		reqs := map[models.Task]models.LoadRequest{models.TaskGenerate: p.LoadRequest}
-		if p.EmbeddingModel != "" {
-			reqs[models.TaskEmbed] = models.LoadRequest{Task: models.TaskEmbed, Model: p.EmbeddingModel}
+		if p.GPUMemoryUtilization == 0 && len(sidecars) > 0 {
+			p.GPUMemoryUtilization = models.GenerateUtilizationBeside(sidecars)
 		}
-		if p.RerankModel != "" {
-			reqs[models.TaskRerank] = models.LoadRequest{Task: models.TaskRerank, Model: p.RerankModel}
-		}
+		reqs[models.TaskGenerate] = p.LoadRequest
 		apply := func() error { return h.fleet.Apply(reqs, true) }
 		if p.PruneUnusedWeights {
 			apply = func() error { return h.fleet.ApplyAndPrune(reqs) }
@@ -1410,7 +1468,7 @@ func (h *Handler) servedModels(w http.ResponseWriter, _ *http.Request) {
 	served := []servedModel{}
 	if h.fleet != nil {
 		status := h.fleet.Status()
-		for _, task := range []models.Task{models.TaskGenerate, models.TaskEmbed, models.TaskRerank} {
+		for _, task := range models.Tasks() {
 			s, ok := status.Models[task]
 			if !ok || s.Model == "" {
 				continue

@@ -125,8 +125,8 @@ func TestSnapshotRevision(t *testing.T) {
 
 func TestFetchFullSnapshotSkipsLocalDirectories(t *testing.T) {
 	for _, p := range []string{"/models/qwen", "qwen36-35b-a3b-fp8"} {
-		if err := fetchFullSnapshot(context.Background(), p); err != nil {
-			t.Fatalf("%s: a local model must not be fetched: %v", p, err)
+		if dir, err := fetchFullSnapshot(context.Background(), p, ""); err != nil || dir != "" {
+			t.Fatalf("%s: a local model must not be fetched: %q %v", p, dir, err)
 		}
 	}
 }

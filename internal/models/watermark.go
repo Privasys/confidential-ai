@@ -35,7 +35,7 @@ import (
 // a caller asks for the mark explicitly.
 
 // watermarkDetectorPort is the loopback port of the detection helper.
-// 8000-8002 are the vLLM instances; 8080 is reserved.
+// 8000-8003 are the vLLM instances; 8080 is reserved.
 const watermarkDetectorPort = 8009
 
 // watermarkKeyPath is where the instance key lives, beside the model cache

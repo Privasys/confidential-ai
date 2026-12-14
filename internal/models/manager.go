@@ -35,14 +35,32 @@ const (
 
 // Task selects the vLLM runner mode for an instance. The fleet serves the
 // chat LLM (generate) next to the small pooling models Drive's RAG needs
-// (embed + rerank) on the same GPU, each as its own vLLM subprocess.
+// (embed + rerank) and a speech-to-text model (transcribe) on the same GPU,
+// each as its own vLLM subprocess.
 type Task string
 
 const (
 	TaskGenerate Task = "generate"
 	TaskEmbed    Task = "embed"
 	TaskRerank   Task = "rerank"
+	// TaskTranscribe serves an encoder-decoder speech-to-text model behind
+	// /v1/audio/transcriptions on vLLM's default (generate) runner. Unlike
+	// every other engine it runs WITHOUT batch invariance (see vllmEnv).
+	TaskTranscribe Task = "transcribe"
 )
+
+// TranscribeGPUMemoryUtilization is the transcribe engine's default memory
+// slice when the request names none. The nano ASR checkpoint is small and
+// its decoder context short, so it takes half the 0.08 the 32k-context
+// pooling sidecars need.
+const TranscribeGPUMemoryUtilization = 0.04
+
+// TranscribeMaxAudioSeconds is the longest audio the transcribe engine
+// accepts: vllmEnv sets VLLM_MAX_AUDIO_DECODE_DURATION_S to it, and vLLM
+// rejects a longer clip rather than truncating it. The proxy meters this many
+// seconds for a successful transcription whose response reports no duration,
+// so a missing usage block can never under-charge.
+const TranscribeMaxAudioSeconds = 600
 
 // NormalizeTask maps the wire value to a known Task ("" means generate,
 // the historic single-model behaviour). Unknown values return an error.
@@ -50,10 +68,10 @@ func NormalizeTask(t Task) (Task, error) {
 	switch t {
 	case "", TaskGenerate:
 		return TaskGenerate, nil
-	case TaskEmbed, TaskRerank:
+	case TaskEmbed, TaskRerank, TaskTranscribe:
 		return t, nil
 	default:
-		return "", fmt.Errorf("unknown task %q (want generate, embed or rerank)", t)
+		return "", fmt.Errorf("unknown task %q (want generate, embed, rerank or transcribe)", t)
 	}
 }
 
@@ -73,12 +91,22 @@ type LoadRequest struct {
 	// Task selects the vLLM runner mode. Empty means generate (the chat
 	// LLM). embed serves an OpenAI-compatible /v1/embeddings pooling
 	// model; rerank serves a sequence-classification scorer behind
-	// /v1/rerank. Each task runs as its own vLLM subprocess on its own
-	// port; see Fleet.
+	// /v1/rerank; transcribe serves a speech-to-text model behind
+	// /v1/audio/transcriptions. Each task runs as its own vLLM subprocess
+	// on its own port; see Fleet.
 	Task Task `json:"task,omitempty"`
 
-	Model                string  `json:"model"`                            // canonical served name (required)
-	Source               string  `json:"source,omitempty"`                 // optional loader hint: path or HF repo
+	Model  string `json:"model"`            // canonical served name (required)
+	Source string `json:"source,omitempty"` // optional loader hint: path or HF repo
+
+	// Revision pins a Hugging Face model to one commit (40 hex characters).
+	// The loader fetches exactly that commit, serves it from its snapshot
+	// directory, and fails the load rather than serve anything else. Part
+	// of the persisted request, so a boot restore loads the same commit.
+	// Empty means unpinned: the repository's main at load time, with a
+	// warning in the log. Must be empty for a local or disk model.
+	Revision string `json:"revision,omitempty"`
+
 	Dtype                string  `json:"dtype,omitempty"`                  // default "auto"
 	Quantization         string  `json:"quantization,omitempty"`           // awq, gptq, int4, etc.
 	MaxModelLen          int     `json:"max_model_len,omitempty"`          // default 8192
@@ -471,6 +499,33 @@ func (m *Manager) normalizeRequest(req LoadRequest) LoadRequest {
 	if req.Dtype == "" {
 		req.Dtype = "auto"
 	}
+	if m.task == TaskTranscribe {
+		// A small slice next to the chat LLM and the same tight batch cap
+		// as the pooling sidecars. MaxModelLen stays unset: vLLM takes the
+		// decoder's own limit from the checkpoint (a 32k default would only
+		// inflate the KV reservation of a model that emits short texts).
+		// The chat-only settings are cleared, so neither the argv nor the
+		// status or persisted request can claim them for an engine that
+		// does not use them.
+		if req.GPUMemoryUtilization == 0 {
+			req.GPUMemoryUtilization = TranscribeGPUMemoryUtilization
+		}
+		if req.MaxNumSeqs == 0 {
+			req.MaxNumSeqs = 4
+		}
+		req.EnableChunkedPrefill = false
+		req.MaxNumBatchedTokens = 0
+		req.EnablePrefixCaching = false
+		req.KVOffloadingSizeGB = 0
+		req.ReasoningParser = ""
+		req.ToolCallParser = ""
+		req.EnableAutoToolChoice = false
+		req.ChatTemplate = ""
+		req.EnableThinking = false
+		req.ReasoningEffortMap = ""
+		req.Watermark = false
+		return req
+	}
 	if m.task == TaskEmbed || m.task == TaskRerank {
 		// Pooling / classification instances share the GPU with the main
 		// LLM: a small utilisation slice with full 32k document context,
@@ -485,7 +540,7 @@ func (m *Manager) normalizeRequest(req LoadRequest) LoadRequest {
 			req.MaxModelLen = 32768
 		}
 		if req.GPUMemoryUtilization == 0 {
-			req.GPUMemoryUtilization = 0.08
+			req.GPUMemoryUtilization = PoolingGPUMemoryUtilization
 		}
 		if req.MaxNumSeqs == 0 {
 			req.MaxNumSeqs = 4
@@ -504,7 +559,7 @@ func (m *Manager) normalizeRequest(req LoadRequest) LoadRequest {
 		req.MaxModelLen = 8192
 	}
 	if req.GPUMemoryUtilization == 0 {
-		req.GPUMemoryUtilization = 0.90
+		req.GPUMemoryUtilization = GenerateGPUMemoryUtilization
 	}
 	if req.MaxNumSeqs == 0 {
 		// vLLM's own default (1024) is sized for serving clusters and
@@ -771,11 +826,46 @@ func (m *Manager) doLoad(req LoadRequest, gen uint64) {
 	m.runVLLM(ctx, req, loaderID, modelPath, gen)
 }
 
+// prepareModelPath fetches the model's files and returns the path vLLM
+// serves. A pinned model (req.Revision) is served from the snapshot
+// directory of exactly that commit, so vLLM reads those files and fetches
+// nothing else; a commit that cannot be had fails the load. An unpinned
+// Hugging Face model is fetched at the repository's main, as before, with a
+// warning in the log; a failed fetch leaves vLLM to fetch its own set.
+func (m *Manager) prepareModelPath(ctx context.Context, req LoadRequest, modelPath string, gen uint64) (string, error) {
+	m.ifGen(gen, func() { m.message = "Fetching model files" })
+	if req.Revision != "" {
+		dir, err := resolvePinnedSnapshot(ctx, modelPath, req.Revision)
+		if err != nil {
+			return "", fmt.Errorf("pinned revision: %w", err)
+		}
+		return dir, nil
+	}
+	if !isHubID(modelPath) {
+		return modelPath, nil // a /models directory or a dm-verity disk
+	}
+	log.Printf("[models] WARNING %s: %s is unpinned: serving whatever commit its main points at; set a revision to pin it", m.task, modelPath)
+	// The whole published commit, not just what this vLLM fetches, so the
+	// digest depends on the model alone (digest.go).
+	if _, err := fetchSnapshot(ctx, modelPath, ""); err != nil {
+		log.Printf("[models] %s: full snapshot of %q not fetched, vLLM fetches its own set: %v", m.task, modelPath, err)
+	}
+	return modelPath, nil
+}
+
 // runVLLM spawns the vLLM subprocess for the (normalized) request,
 // tracks progress, and blocks until the process exits. Shared tail of
 // doLoad for all tasks; ctx is doLoad's cancellable load context, gen
 // the load generation guarding every state write.
 func (m *Manager) runVLLM(ctx context.Context, req LoadRequest, loaderID, modelPath string, gen uint64) {
+	// The model's files first: a pinned commit that cannot be served fails
+	// the load here, before any engine or cache is touched.
+	modelPath, err := m.prepareModelPath(ctx, req, modelPath, gen)
+	if err != nil {
+		m.setFailed(gen, err.Error())
+		return
+	}
+
 	// Dirty-load cache guard. The JIT/compile caches below (Triton,
 	// VLLM_CACHE_ROOT, FlashInfer via HOME) persist on /data, and a load
 	// killed mid-JIT-write leaves truncated entries that poison the next
@@ -787,13 +877,6 @@ func (m *Manager) runVLLM(ctx context.Context, req LoadRequest, loaderID, modelP
 	// sentinel is cleared on readiness. Entrypoint.sh separately wipes on
 	// image-digest change (cross-version invalidation).
 	m.wipeCachesIfDirtyLoad()
-
-	// The whole published commit, not just what this vLLM fetches, so the
-	// digest depends on the model alone (digest.go).
-	m.ifGen(gen, func() { m.message = "Fetching model files" })
-	if err := fetchFullSnapshot(ctx, modelPath); err != nil {
-		log.Printf("[models] %s: full snapshot of %q not fetched, vLLM fetches its own set: %v", m.task, modelPath, err)
-	}
 
 	args := buildVLLMArgs(req, modelPath, m.vllmPort)
 
@@ -811,48 +894,7 @@ func (m *Manager) runVLLM(ctx context.Context, req LoadRequest, loaderID, modelP
 	}
 
 	cmd := exec.CommandContext(ctx, "vllm", args...)
-	cmd.Env = append(os.Environ(),
-		// Force PyTorch / cuBLAS into deterministic-workspace mode.
-		// Required for torch.use_deterministic_algorithms() under
-		// CUDA >= 10.2; vLLM picks this up via PyTorch.
-		"CUBLAS_WORKSPACE_CONFIG=:4096:8",
-		"PYTHONHASHSEED=0",
-		// Persist Triton's JIT kernel cache on the encrypted volume.
-		// Default is ~/.triton in the container OVERLAY, wiped on every
-		// redeploy — and vLLM 0.27's Qwen Triton warmup front-loads ~20
-		// minutes of GDN-kernel autotune compiles into startup. On /data
-		// that cost is paid once per volume; vLLM's own compile cache
-		// (VLLM_CACHE_ROOT) already lands on /data/.cache/vllm.
-		"TRITON_CACHE_DIR=/data/.cache/triton",
-		// VLLM_USE_V1 intentionally NOT set: defaults to V1 in
-		// vLLM >= 0.19, which is what we want for throughput.
-		//
-		// Bound the FlashInfer/Triton JIT compile fan-out. Uncapped, the
-		// MoE kernel build launches one cicc per core (26 on the H100
-		// shape) at 3-6 GB each — enough to stall the whole host in
-		// reclaim (or, under a memcg, OOM it). MAX_JOBS gates ninja /
-		// torch cpp_extension builds; NVCC_THREADS gates per-invocation
-		// nvcc parallelism; FLASHINFER_JIT_MAX_WORKERS gates FlashInfer's
-		// own pool on versions that support it.
-		"MAX_JOBS=6",
-		"NVCC_THREADS=2",
-		"FLASHINFER_JIT_MAX_WORKERS=6",
-	)
-	// Persist the JIT/compile caches across container recreations by
-	// homing vLLM on the encrypted volume when one is mounted. FlashInfer
-	// resolves its cache via expanduser("~/.cache/flashinfer") — HOME, not
-	// XDG — and a fresh container overlay otherwise pays the full
-	// per-architecture nvcc compile (~8 min for the Qwen GDN sm_90a
-	// kernels) on EVERY image upgrade/redeploy. Triton and HF caches ride
-	// along, all inside the LUKS volume, never on the host.
-	if info, statErr := os.Stat("/data"); statErr == nil && info.IsDir() {
-		cmd.Env = append(cmd.Env, "HOME=/data")
-	}
-	// The CPU tier (see KVOffloadingSizeGB) uses the simple connector: an
-	// anonymous mapping and DMA copies only.
-	if req.KVOffloadingSizeGB > 0 && req.EnablePrefixCaching {
-		cmd.Env = append(cmd.Env, "VLLM_USE_SIMPLE_KV_OFFLOAD=1")
-	}
+	cmd.Env = vllmEnv(m.task, req)
 	// Put vLLM + every worker it spawns in their own process group so
 	// Unload() can SIGKILL the whole tree at once via `kill -- -pgid`.
 	// Without this, vLLM EngineCore / ray workers survive Process.Kill
@@ -1113,6 +1155,67 @@ func (m *Manager) healthOK(ctx context.Context) bool {
 	return resp.StatusCode == http.StatusOK
 }
 
+// vllmEnv is the environment of the engine for task: this process's own
+// (which carries the image's VLLM_BATCH_INVARIANT=1, Dockerfile.prod) plus the
+// engine settings below. os/exec keeps the LAST value of a duplicated key, so
+// an entry appended here overrides the inherited one.
+func vllmEnv(task Task, req LoadRequest) []string {
+	env := append(os.Environ(),
+		// Force PyTorch / cuBLAS into deterministic-workspace mode.
+		// Required for torch.use_deterministic_algorithms() under
+		// CUDA >= 10.2; vLLM picks this up via PyTorch.
+		"CUBLAS_WORKSPACE_CONFIG=:4096:8",
+		"PYTHONHASHSEED=0",
+		// Persist Triton's JIT kernel cache on the encrypted volume.
+		// Default is ~/.triton in the container OVERLAY, wiped on every
+		// redeploy — and vLLM 0.27's Qwen Triton warmup front-loads ~20
+		// minutes of GDN-kernel autotune compiles into startup. On /data
+		// that cost is paid once per volume; vLLM's own compile cache
+		// (VLLM_CACHE_ROOT) already lands on /data/.cache/vllm.
+		"TRITON_CACHE_DIR=/data/.cache/triton",
+		// VLLM_USE_V1 intentionally NOT set: defaults to V1 in
+		// vLLM >= 0.19, which is what we want for throughput.
+		//
+		// Bound the FlashInfer/Triton JIT compile fan-out. Uncapped, the
+		// MoE kernel build launches one cicc per core (26 on the H100
+		// shape) at 3-6 GB each — enough to stall the whole host in
+		// reclaim (or, under a memcg, OOM it). MAX_JOBS gates ninja /
+		// torch cpp_extension builds; NVCC_THREADS gates per-invocation
+		// nvcc parallelism; FLASHINFER_JIT_MAX_WORKERS gates FlashInfer's
+		// own pool on versions that support it.
+		"MAX_JOBS=6",
+		"NVCC_THREADS=2",
+		"FLASHINFER_JIT_MAX_WORKERS=6",
+	)
+	// Persist the JIT/compile caches across container recreations by
+	// homing vLLM on the encrypted volume when one is mounted. FlashInfer
+	// resolves its cache via expanduser("~/.cache/flashinfer") — HOME, not
+	// XDG — and a fresh container overlay otherwise pays the full
+	// per-architecture nvcc compile (~8 min for the Qwen GDN sm_90a
+	// kernels) on EVERY image upgrade/redeploy. Triton and HF caches ride
+	// along, all inside the LUKS volume, never on the host.
+	if info, statErr := os.Stat("/data"); statErr == nil && info.IsDir() {
+		env = append(env, "HOME=/data")
+	}
+	// The CPU tier (see KVOffloadingSizeGB) uses the simple connector: an
+	// anonymous mapping and DMA copies only.
+	if req.KVOffloadingSizeGB > 0 && req.EnablePrefixCaching {
+		env = append(env, "VLLM_USE_SIMPLE_KV_OFFLOAD=1")
+	}
+	if task == TaskTranscribe {
+		// The transcribe engine runs WITHOUT batch invariance, overriding
+		// the image's VLLM_BATCH_INVARIANT=1 (last value wins), and its
+		// responses say so (reproducibility.batch_invariance false). The
+		// decode cap makes TranscribeMaxAudioSeconds a true upper bound
+		// for the proxy's metering fallback.
+		env = append(env,
+			"VLLM_BATCH_INVARIANT=0",
+			"VLLM_MAX_AUDIO_DECODE_DURATION_S="+strconv.Itoa(TranscribeMaxAudioSeconds),
+		)
+	}
+	return env
+}
+
 // vllmExitError marks a readiness failure caused by the vLLM process
 // dying (as opposed to a health-check timeout). It carries the exit
 // status plus the most informative recent stderr lines so the operator
@@ -1163,7 +1266,8 @@ func (e *vllmExitError) Error() string {
 // Batch invariance is the engine's, not this argv's: every vLLM this
 // process starts inherits VLLM_BATCH_INVARIANT from the image
 // (Dockerfile.prod), where the GDN path gets it from the patched
-// vllm#45819. With it, a request's tokens do not depend on what else was
+// vllm#45819, except the transcribe engine, whose environment turns it off
+// (vllmEnv). With it, a request's tokens do not depend on what else was
 // batched with it; without it, only a request that ran alone reproduces
 // (measured 2026-09-10).
 func buildVLLMArgs(req LoadRequest, modelPath string, port int) []string {
@@ -1193,6 +1297,9 @@ func buildVLLMArgs(req LoadRequest, modelPath string, port int) []string {
 	// /v1/embeddings pooling API, `classify` the cross-encoder scoring
 	// API behind /v1/rerank (the Qwen3 reranker is loaded as sequence
 	// classification via HFOverrides and scores with the yes-logit).
+	// transcribe uses the default runner too: vLLM serves
+	// /v1/audio/transcriptions for any model implementing its
+	// SupportsTranscription interface.
 	switch req.Task {
 	case TaskEmbed:
 		args = append(args, "--runner", "pooling", "--convert", "embed")
@@ -1203,28 +1310,40 @@ func buildVLLMArgs(req LoadRequest, modelPath string, port int) []string {
 		args = append(args, "--hf-overrides", req.HFOverrides)
 	}
 
-	batchedTokens := req.MaxNumBatchedTokens
-	if req.EnableChunkedPrefill {
-		if batchedTokens == 0 {
-			batchedTokens = 32768
+	// The prefill policy is the text models' (see above). The transcribe
+	// engine is an encoder-decoder whose prompt is the audio features plus a
+	// few decoder tokens, so it takes vLLM's own scheduling defaults: no
+	// chunked-prefill flag and no batched-token budget. Its other chat-only
+	// settings (prefix caching, KV offload, parsers, templates) are cleared
+	// by normalizeRequest.
+	if req.Task != TaskTranscribe {
+		batchedTokens := req.MaxNumBatchedTokens
+		if req.EnableChunkedPrefill {
+			if batchedTokens == 0 {
+				batchedTokens = 32768
+			}
+			args = append(args, "--enable-chunked-prefill")
+		} else {
+			// Single-block prefill: vLLM rejects MNBT < max_model_len in
+			// this mode, so clamp up rather than fail at engine init.
+			if batchedTokens < req.MaxModelLen {
+				batchedTokens = req.MaxModelLen
+			}
+			if batchedTokens < 16384 {
+				batchedTokens = 16384
+			}
+			args = append(args, "--no-enable-chunked-prefill")
 		}
-		args = append(args, "--enable-chunked-prefill")
-	} else {
-		// Single-block prefill: vLLM rejects MNBT < max_model_len in
-		// this mode, so clamp up rather than fail at engine init.
-		if batchedTokens < req.MaxModelLen {
-			batchedTokens = req.MaxModelLen
-		}
-		if batchedTokens < 16384 {
-			batchedTokens = 16384
-		}
-		args = append(args, "--no-enable-chunked-prefill")
+		args = append(args, "--max-num-batched-tokens", fmt.Sprintf("%d", batchedTokens))
 	}
 
+	args = append(args, "--no-enable-log-requests")
+	// The transcribe engine leaves max_model_len to the checkpoint unless
+	// the request sets one (normalizeRequest gives it no default).
+	if req.Task != TaskTranscribe || req.MaxModelLen > 0 {
+		args = append(args, "--max-model-len", fmt.Sprintf("%d", req.MaxModelLen))
+	}
 	args = append(args,
-		"--max-num-batched-tokens", fmt.Sprintf("%d", batchedTokens),
-		"--no-enable-log-requests",
-		"--max-model-len", fmt.Sprintf("%d", req.MaxModelLen),
 		"--gpu-memory-utilization", fmt.Sprintf("%.2f", req.GPUMemoryUtilization),
 		"--dtype", req.Dtype,
 		// Loopback only: the proxy in this container is vLLM's one caller.

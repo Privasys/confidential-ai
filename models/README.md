@@ -76,29 +76,45 @@ full reproducibility protocol.
 
 The fleet serves two small pooling models NEXT TO the chat LLM on the
 same H100, each as its own vLLM subprocess (`internal/models/fleet.go`;
-generate on `--vllm-port`, embed on `+1`, rerank on `+2`):
+generate on `--vllm-port`, embed on `+1`, rerank on `+2`, and the
+speech-to-text model on `+3`):
 
 | Canonical id | Model | Serving | Endpoint | Disk |
 |--------------|-------|---------|----------|------|
 | `qwen3-embedding-06b` | Qwen/Qwen3-Embedding-0.6B | `--task embed` | `POST /v1/embeddings` | model-qwen3-embedding-06b (2 GB + verity) |
 | `qwen3-reranker-06b` | Qwen/Qwen3-Reranker-0.6B | `--task score` + seq-classification `--hf-overrides` (score = yes-logit) | `POST /v1/rerank` | model-qwen3-reranker-06b (2 GB + verity) |
+| `CohereLabs/cohere-transcribe-2.0-nano-vllm` | CohereLabs/cohere-transcribe-2.0-nano-vllm at revision `afd6933fb4202af436a027b70aa3f8cab490769c` (Apache-2.0; vLLM architecture `CohereAsrV2ForConditionalGeneration`) | default runner, `VLLM_BATCH_INVARIANT=0`, gpu util 0.04 by default | `POST /v1/audio/transcriptions` | Hugging Face snapshot (no disk yet) |
 
 Configure via the flat load payload: `{"model": "qwen36-35b-a3b-fp8",
 "embedding_model": "qwen3-embedding-06b", "rerank_model":
-"qwen3-reranker-06b", ...}`. The payload is declarative (omitting a
-sidecar unloads it); loads are sequenced main-model-first so the LLM
-claims its memory slice (util 0.86) before the sidecars take ~0.05
-each. Readiness = ALL configured models serving; `GET /v1/models/status`
+"qwen3-reranker-06b", "transcribe_model":
+"CohereLabs/cohere-transcribe-2.0-nano-vllm", ...}`. The payload is
+declarative (omitting a sidecar unloads it); loads are sequenced main-model-first so the LLM
+claims its memory slice (0.74 in production) before the sidecars take
+theirs (0.08 each for embed and rerank, 0.04 for transcribe; 0.94 in all). Readiness = ALL configured models serving; `GET /v1/models/status`
 carries per-task progress under `models`, and the aggregate `message`
 names which model is loading.
 
 Both endpoints sit behind the same mandatory inference auth and freeze
 gate as chat, and meter input tokens under their own ledger resources
-(`ai_input_tokens_qwen3_{embedding,reranker}_06b`, 0.1 cr/token). The
+(`ai_input_tokens_qwen3_{embedding,reranker}_06b`, 0.1 cr/token). Transcriptions go through the same gates and meter seconds of audio (the engine's `usage.seconds`, or `duration` for `verbose_json`) as input units under the transcription model's slug; `stream=true` is refused because a streamed transcription reports no duration. The
 attested serving manifest for dependants (Privasys Drive pins the fleet
 via OID 65230.7.1) is `GET /.well-known/served-models`: build identity +
 every served model with its dm-verity digest. An embedding-model change
 is a Drive reindex event — version deliberately.
+
+### Revision pins
+
+Each model in the load payload can be pinned to one Hugging Face commit: `revision` for the chat model, `embedding_revision`, `rerank_revision` and `transcribe_revision` for the sidecars (a full 40-character commit id; a branch or tag is refused because it can be moved). A pinned model is fetched at exactly that commit and served from that commit's snapshot directory; if the hub hands back another commit, or the commit is neither fetchable nor already on the volume, the load fails (`state: failed`, the reason under `error`) and nothing is served. The pin is part of the saved load, so a boot restore loads the same commit, from the volume when the hub cannot be reached. An unpinned model is fetched at the repository's current `main`, as before, and the container log carries a warning naming it. Either way `/.well-known/served-models` reports the commit served as `revision`.
+
+Production pins:
+
+| Model | Pinned commit |
+|-------|---------------|
+| Qwen/Qwen4-35B-A3B-FP8 | `96ea0a8503cae69ab63ba4710bce595e50d2998e` |
+| CohereLabs/cohere-transcribe-2.0-nano-vllm | `afd6933fb4202af436a027b70aa3f8cab490769c` |
+| Qwen/Qwen3-Embedding-0.6B | 97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3 |
+| Qwen/Qwen3-Reranker-0.6B | e61197ed45024b0ed8a2d74b80b4d909f1255473 |
 
 ## Canonical model id (a.k.a. `--served-model-name`)
 

@@ -24,6 +24,8 @@ func TestNormalizeIdempotent(t *testing.T) {
 		{TaskGenerate, LoadRequest{Model: "gemma4-27b"}},
 		{TaskEmbed, LoadRequest{Model: "qwen3-embedding-06b"}},
 		{TaskRerank, LoadRequest{Model: "qwen3-reranker-06b"}},
+		{TaskTranscribe, LoadRequest{Model: "CohereLabs/cohere-transcribe-2.0-nano-vllm"}},
+		{TaskTranscribe, LoadRequest{Model: "CohereLabs/cohere-transcribe-2.0-nano-vllm", EnablePrefixCaching: true, EnableChunkedPrefill: true, ReasoningParser: "qwen3"}},
 	}
 	for _, c := range cases {
 		m := NewManager(c.task, t.TempDir(), 18000, "", "")

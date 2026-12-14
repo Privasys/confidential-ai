@@ -73,9 +73,9 @@ func TestBuildVLLMArgs_MemoryTuningFlags(t *testing.T) {
 	args := buildVLLMArgs(req, "/models/m", 8000)
 
 	for flag, want := range map[string]string{
-		"--max-num-seqs":              "64",
-		"--kv-cache-dtype":            "fp8",
-		"--mamba-ssm-cache-dtype":     "bfloat16",
+		"--max-num-seqs":               "64",
+		"--kv-cache-dtype":             "fp8",
+		"--mamba-ssm-cache-dtype":      "bfloat16",
 		"--max-cudagraph-capture-size": "64",
 	} {
 		if got := flagValue(args, flag); got != want {
@@ -173,7 +173,7 @@ func TestBuildVLLMArgs_GenerateHasNoTaskFlag(t *testing.T) {
 }
 
 func TestNormalizeTask(t *testing.T) {
-	for in, want := range map[Task]Task{"": TaskGenerate, TaskGenerate: TaskGenerate, TaskEmbed: TaskEmbed, TaskRerank: TaskRerank} {
+	for in, want := range map[Task]Task{"": TaskGenerate, TaskGenerate: TaskGenerate, TaskEmbed: TaskEmbed, TaskRerank: TaskRerank, TaskTranscribe: TaskTranscribe} {
 		got, err := NormalizeTask(in)
 		if err != nil || got != want {
 			t.Errorf("NormalizeTask(%q) = %q, %v; want %q", in, got, err, want)
@@ -181,6 +181,8 @@ func TestNormalizeTask(t *testing.T) {
 	}
 	if _, err := NormalizeTask("classify"); err == nil {
 		t.Error("unknown task must be rejected")
+	} else if !strings.Contains(err.Error(), "transcribe") {
+		t.Errorf("the error must list every task: %v", err)
 	}
 }
 

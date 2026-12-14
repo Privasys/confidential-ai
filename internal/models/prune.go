@@ -13,7 +13,7 @@ import (
 // hubRepoDir is the hub cache directory of a Hugging Face repository id,
 // or "" for a loader id that is not one (a local path or a bare name).
 func hubRepoDir(repoID string) string {
-	if !strings.Contains(repoID, "/") || filepath.IsAbs(repoID) {
+	if !isHubID(repoID) {
 		return ""
 	}
 	return "models--" + strings.ReplaceAll(repoID, "/", "--")

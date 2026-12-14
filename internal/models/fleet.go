@@ -2,6 +2,7 @@ package models
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,13 +10,15 @@ import (
 	"time"
 )
 
-// Fleet coordinates up to three vLLM instances on one GPU: the chat LLM
-// (generate) plus the small pooling models Drive's in-enclave RAG needs
-// (embed + rerank). Each task is its own Manager / subprocess / port:
+// Fleet coordinates up to four vLLM instances on one GPU: the chat LLM
+// (generate), the small pooling models Drive's in-enclave RAG needs
+// (embed + rerank) and a small speech-to-text model (transcribe). Each task
+// is its own Manager / subprocess / port:
 //
-//	generate  basePort     (historically 8000)
-//	embed     basePort + 1
-//	rerank    basePort + 2
+//	generate    basePort     (historically 8000)
+//	embed       basePort + 1
+//	rerank      basePort + 2
+//	transcribe  basePort + 3
 //
 // Loads are SEQUENCED, main model first: vLLM sizes its memory pool from
 // a startup profile run, so the ~14-min FlashInfer cold start of the main
@@ -52,12 +55,17 @@ type Fleet struct {
 	seqDone chan struct{}
 }
 
-// taskOrder is the load sequence: main model first (see VRAM plan).
-var taskOrder = []Task{TaskGenerate, TaskEmbed, TaskRerank}
+// taskOrder is the load sequence: main model first (see VRAM plan). A
+// task's index is also its port offset from basePort, so a new task goes at
+// the end.
+var taskOrder = []Task{TaskGenerate, TaskEmbed, TaskRerank, TaskTranscribe}
 
-// NewFleet constructs the three per-task Managers. stateFile is the
+// Tasks returns every task the fleet serves, in load (and port) order.
+func Tasks() []Task { return append([]Task(nil), taskOrder...) }
+
+// NewFleet constructs the per-task Managers. stateFile is the
 // generate instance's persistence path (back-compat: /data/last-load.json);
-// the pooling instances persist next to it as last-load-<task>.json.
+// the other instances persist next to it as last-load-<task>.json.
 // Empty stateFile disables persistence for all instances.
 func NewFleet(modelsDir string, basePort int, roothashDir, stateFile string) *Fleet {
 	stateFor := func(task Task) string {
@@ -138,9 +146,27 @@ func (f *Fleet) apply(reqs map[Task]LoadRequest, declarative, prune bool) error 
 		if req.Model == "" {
 			return fmt.Errorf("task %s: model field is required", task)
 		}
+		if req.Revision != "" && !IsCommitRevision(req.Revision) {
+			return fmt.Errorf("task %s: revision %q is not a full commit id (40 lowercase hex characters)", task, req.Revision)
+		}
 	}
 
 	f.mu.Lock()
+	// The engines share one GPU: refuse a set whose memory slices add up to
+	// more than all of it, rather than let the last engine fail at start.
+	after := map[Task]LoadRequest{}
+	if !declarative {
+		for task, req := range f.desired {
+			after[task] = req
+		}
+	}
+	for task, req := range reqs {
+		after[task] = req
+	}
+	if err := f.checkGPUBudget(after); err != nil {
+		f.mu.Unlock()
+		return err
+	}
 	f.seq++
 	seq := f.seq
 	var unloads []Task
@@ -173,6 +199,64 @@ func (f *Fleet) apply(reqs map[Task]LoadRequest, declarative, prune bool) error 
 		}
 		f.runSequence(seq, reqs, unloads, prune)
 	}()
+	return nil
+}
+
+// Default GPU memory slices (normalizeRequest applies them when a request
+// names none) and the budget the defaults are sized to.
+const (
+	// GenerateGPUMemoryUtilization is the chat model's slice when it runs
+	// alone.
+	GenerateGPUMemoryUtilization = 0.90
+	// PoolingGPUMemoryUtilization is each embed/rerank sidecar's slice.
+	PoolingGPUMemoryUtilization = 0.08
+	// DefaultGPUBudget is what the four engines' default slices add up to
+	// (0.74 + 0.08 + 0.08 + 0.04), leaving the rest of the GPU to the CUDA
+	// contexts. GenerateUtilizationBeside sizes the chat model to it.
+	DefaultGPUBudget = 0.94
+)
+
+// defaultUtilization is a task's slice when its request names none.
+func defaultUtilization(task Task) float64 {
+	switch task {
+	case TaskEmbed, TaskRerank:
+		return PoolingGPUMemoryUtilization
+	case TaskTranscribe:
+		return TranscribeGPUMemoryUtilization
+	}
+	return GenerateGPUMemoryUtilization
+}
+
+// GenerateUtilizationBeside is the chat model's default slice next to the
+// given sidecars: what DefaultGPUBudget leaves after their default slices,
+// and never more than GenerateGPUMemoryUtilization. With all three sidecars
+// it is 0.74.
+func GenerateUtilizationBeside(sidecars []Task) float64 {
+	u := DefaultGPUBudget
+	for _, task := range sidecars {
+		u -= defaultUtilization(task)
+	}
+	u = math.Round(u*100) / 100
+	return min(u, GenerateGPUMemoryUtilization)
+}
+
+// checkGPUBudget refuses a desired set whose effective slices (explicit or
+// default) add up to more than the whole GPU.
+func (f *Fleet) checkGPUBudget(set map[Task]LoadRequest) error {
+	var total float64
+	var parts []string
+	for _, task := range taskOrder {
+		req, ok := set[task]
+		if !ok {
+			continue
+		}
+		u := f.instances[task].normalizeRequest(req).GPUMemoryUtilization
+		total += u
+		parts = append(parts, fmt.Sprintf("%s %.2f", task, u))
+	}
+	if total > 1.0+1e-9 {
+		return fmt.Errorf("GPU memory over budget: %s = %.2f, more than the whole GPU (1.0); lower gpu_memory_utilization", strings.Join(parts, " + "), total)
+	}
 	return nil
 }
 
@@ -319,8 +403,9 @@ type FleetStatus struct {
 
 // loadWeight approximates each task's share of total startup time for
 // the aggregate progress bar: the main LLM dominates (cold FlashInfer
-// JIT ~14 min) while the 0.6B pooling models load in seconds.
-var loadWeight = map[Task]float64{TaskGenerate: 0.9, TaskEmbed: 0.05, TaskRerank: 0.05}
+// JIT ~14 min) while the 0.6B pooling models and the nano ASR model load in
+// seconds. The weights sum to 1.
+var loadWeight = map[Task]float64{TaskGenerate: 0.88, TaskEmbed: 0.04, TaskRerank: 0.04, TaskTranscribe: 0.04}
 
 // Status returns the aggregate + per-task status document.
 func (f *Fleet) Status() FleetStatus {

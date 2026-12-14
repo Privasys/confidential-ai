@@ -153,6 +153,44 @@
       }
     },
     {
+      "name": "transcribe",
+      "description": "Transcribe speech to text with the confidential speech-to-text model (OpenAI-compatible /v1/audio/transcriptions). The request is multipart/form-data with the audio in the file field, up to 25 MiB and 600 seconds. Not batch invariant: the reproducibility block says batch_invariance false. Metered per second of audio under the transcription model's own resource.",
+      "endpoint": "/v1/audio/transcriptions",
+      "x-privasys": { "content_type": "multipart/form-data" },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string",
+            "format": "binary",
+            "contentMediaType": "audio/*",
+            "description": "The audio to transcribe (flac, mp3, mp4, mpeg, mpga, m4a, ogg, wav or webm), sent as the multipart part named file"
+          },
+          "model": {
+            "type": "string",
+            "description": "Transcription model identifier (e.g. CohereLabs/cohere-transcribe-2.0-nano-vllm)"
+          },
+          "language": {
+            "type": "string",
+            "description": "Optional ISO-639-1 language of the audio (e.g. en)"
+          },
+          "response_format": {
+            "type": "string",
+            "description": "json (default), text, srt, verbose_json, vtt or diarized_json, as the model supports"
+          },
+          "temperature": {
+            "type": "number",
+            "description": "Optional sampling temperature (0.0-1.0)"
+          },
+          "prompt": {
+            "type": "string",
+            "description": "Optional text to guide the transcription's style or vocabulary"
+          }
+        },
+        "required": ["file", "model"]
+      }
+    },
+    {
       "name": "served_models",
       "role": "status",
       "description": "The attested serving manifest: build identity plus every served model (task, canonical id, dm-verity digest, state). Dependant enclaves (e.g. Privasys Drive) fetch this over RA-TLS to pin the fleet in their attested-dependency set.",
@@ -218,7 +256,7 @@
     "readiness_path": "/readiness",
     "status_path": "/v1/models/status",
     "title": "Models & vLLM settings",
-    "description": "Load the models this instance serves: the chat LLM, plus optional embedding and reranker sidecars on the same GPU. The instance becomes ready only when ALL configured models are loaded (the main model first, ~15 min cold; the small models load in seconds - follow per-model progress with the model_status action).",
+    "description": "Load the models this instance serves: the chat LLM, plus optional embedding, reranker and speech-to-text sidecars on the same GPU. The instance becomes ready only when ALL configured models are loaded (the main model first, ~15 min cold; the small models load in seconds - follow per-model progress with the model_status action).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -232,7 +270,7 @@
         },
         "embedding_model": {
           "type": "string",
-          "description": "Optional embedding model served behind /v1/embeddings (own vLLM instance, ~5% GPU memory). Leave blank to serve none.",
+          "description": "Optional embedding model served behind /v1/embeddings (own vLLM instance, 8% GPU memory by default). Leave blank to serve none.",
           "x-privasys": {
             "label": "Embedding model",
             "source": { "tool": "model_status", "select": "available" }
@@ -240,11 +278,39 @@
         },
         "rerank_model": {
           "type": "string",
-          "description": "Optional reranker served behind /v1/rerank (own vLLM instance, ~5% GPU memory). Leave blank to serve none.",
+          "description": "Optional reranker served behind /v1/rerank (own vLLM instance, 8% GPU memory by default). Leave blank to serve none.",
           "x-privasys": {
             "label": "Rerank model",
             "source": { "tool": "model_status", "select": "available" }
           }
+        },
+        "transcribe_model": {
+          "type": "string",
+          "description": "Optional speech-to-text model served behind /v1/audio/transcriptions (own vLLM instance, 4% GPU memory by default, not batch invariant). Leave blank to serve none.",
+          "x-privasys": {
+            "label": "Transcription model",
+            "source": { "tool": "model_status", "select": "available" }
+          }
+        },
+        "revision": {
+          "type": "string",
+          "description": "Optional Hugging Face commit (40 hex characters) to pin the chat model to. The instance serves exactly that commit or refuses to load. Blank serves the repository's current main (unpinned).",
+          "x-privasys": { "label": "Model revision" }
+        },
+        "embedding_revision": {
+          "type": "string",
+          "description": "Optional commit pin for the embedding model, as for revision.",
+          "x-privasys": { "label": "Embedding model revision" }
+        },
+        "rerank_revision": {
+          "type": "string",
+          "description": "Optional commit pin for the reranker, as for revision.",
+          "x-privasys": { "label": "Rerank model revision" }
+        },
+        "transcribe_revision": {
+          "type": "string",
+          "description": "Optional commit pin for the speech-to-text model, as for revision.",
+          "x-privasys": { "label": "Transcription model revision" }
         },
         "dtype": {
           "type": "string",
@@ -265,14 +331,14 @@
         },
         "max_num_seqs": {
           "type": "integer",
-          "description": "vLLM --max-num-seqs cap. Lower for very long contexts so the KV cache fits (e.g. 4 for 256k on H100 80GB).",
-          "default": 256,
+          "description": "vLLM --max-num-seqs cap for the chat model. 128 is the production setting for Qwen4 at 0.74 GPU memory; lower it for very long contexts so the KV cache fits (e.g. 4 for 256k on H100 80GB).",
+          "default": 128,
           "x-privasys": { "label": "Max sequences" }
         },
         "gpu_memory_utilization": {
           "type": "number",
-          "description": "GPU memory utilization for the chat model (0.0-1.0). 0.82 leaves room for the embedding + reranker sidecars (~0.08 each: vLLM's KV floor for one 32k sequence is 3.5 GiB per pooling instance).",
-          "default": 0.82,
+          "description": "GPU memory utilization for the chat model (0.0-1.0). 0.74 leaves room for every sidecar: 0.74 + 0.08 (embedding) + 0.08 (reranker) + 0.04 (speech-to-text) = 0.94, the rest being headroom for the four CUDA contexts. Each pooling sidecar needs 0.08 because vLLM's KV floor for one 32k sequence is 3.5 GiB. A set adding up to more than 1.0 is refused.",
+          "default": 0.74,
           "x-privasys": { "label": "GPU memory utilisation" }
         },
         "enable_chunked_prefill": {
